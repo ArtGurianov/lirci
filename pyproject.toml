@@ -6,6 +6,8 @@ build-backend = "setuptools.build_meta"
 name = "lirci"
 description = "Commit-bound local CI diagnostics for trusted workflows on Apple Silicon"
 readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dynamic = ["version"]
 dependencies = ["PyYAML==6.0.3"]

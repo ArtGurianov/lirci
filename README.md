@@ -32,3 +32,7 @@ Use a new private output directory on every attempt. Exit code 0 indicates succe
 - [VM trust model and interrupted-run recovery](docs/TRUST.md)
 - [Synthetic demo inputs](demo/README.md)
 - [Benchmark protocol](docs/BENCHMARK.md)
+
+## License
+
+[Apache License 2.0](LICENSE).
