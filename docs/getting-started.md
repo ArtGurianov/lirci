@@ -1,6 +1,6 @@
 # Get started on Apple Silicon
 
-Use a native ARM64 shell, Python 3.11 or later, Git, Lima 2.x and GnuPG. Keep a dedicated Lima home at ~/.local-ci-runner-lima. The shipped template uses plain mode, disables host mounts and SSH agent forwarding, and installs rootful Docker inside the guest.
+Start from the demo checkout in the [README quickstart](../README.md#run-the-synthetic-demo). Homebrew installs Git and Lima with `lirci`. You also need GnuPG to verify the Ubuntu image. Keep a dedicated Lima home at `~/.local-ci-runner-lima`. The shipped template uses plain mode, disables host mounts and SSH agent forwarding, and installs rootful Docker inside the guest.
 
 ## Verify and pin Ubuntu
 
@@ -25,30 +25,32 @@ limactl start --name=local-ci-v01 --tty=false "$LIMA_HOME/local-ci-v01.yaml"
 )
 ```
 
-From the source checkout, install the CLI and run doctor as described in the [README](../README.md#run-the-synthetic-demo). Stop at a doctor refusal and check the dedicated profile and provisioning.
+Return to [run the workflow and inspect the receipt](../README.md#run-the-workflow-and-inspect-the-receipt). If `lirci doctor` refuses the VM, check the dedicated profile and provisioning before running any jobs.
 
 ## Resume an expected failure
 
-Use a new output directory for each command. For this demonstration, set the synthetic flag in the dedicated VM before running the demo. The first run should exit 1 because only smoke fails with code 42.
+From the demo checkout with the dedicated VM running, use the commands below to trigger a synthetic failure and resume on the same commit.
 
 ```sh
+(
+set -eu
 export LIMA_HOME="$HOME/.local-ci-runner-lima"
 sha=$(git rev-parse HEAD)
 mkdir -p -m 700 .local-ci
+receipt_root=$(mktemp -d .local-ci/resume.XXXXXX)
 limactl shell --workdir=/tmp local-ci-v01 -- sudo -n mkdir -p /var/lib/local-ci-demo
 limactl shell --workdir=/tmp local-ci-v01 -- sudo -n touch /var/lib/local-ci-demo/fail-on-purpose
-.venv/bin/lirci run --repo . --sha "$sha" --workflow demo/workflow.yml \
-  --out .local-ci/expected-failure --trusted-code --parallel 2
-```
-
-Remove the flag, then resume on the same commit and with the same VM.
-
-```sh
+run_exit=0
+lirci run --repo . --sha "$sha" --workflow demo/workflow.yml \
+  --out "$receipt_root/first" --trusted-code --parallel 2 || run_exit=$?
 limactl shell --workdir=/tmp local-ci-v01 -- sudo -n rm /var/lib/local-ci-demo/fail-on-purpose
-.venv/bin/lirci resume --repo . --sha "$sha" --workflow demo/workflow.yml \
-  --receipt .local-ci/expected-failure --out .local-ci/resumed --trusted-code --parallel 2
-.venv/bin/lirci inspect --repo . --sha "$sha" --workflow demo/workflow.yml \
-  --receipt .local-ci/resumed --json
+test "$run_exit" -eq 1
+lirci resume --repo . --sha "$sha" --workflow demo/workflow.yml \
+  --receipt "$receipt_root/first" --out "$receipt_root/resumed" --trusted-code --parallel 2
+lirci inspect --repo . --sha "$sha" --workflow demo/workflow.yml \
+  --receipt "$receipt_root/resumed" --json
+printf 'Receipt directories: %s\n' "$receipt_root"
+)
 ```
 
-The resumed run should exit 0. Four jobs should be reused and only smoke should rerun.
+The first run should exit 1 because only `smoke` fails with code 42. The resumed run should exit 0. Four jobs should be reused and only `smoke` should rerun.

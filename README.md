@@ -6,25 +6,61 @@ Run a restricted GitHub Actions workflow against an exact local Git commit on Ap
 
 The runner is for trusted commits and diagnostic use. Workflows can control the guest Docker daemon, so review the full commit and its dependencies before using --trusted-code. The workflow parser refuses unsupported syntax.
 
+## Install with Homebrew
+
+On Apple Silicon macOS, run these commands from a native arm64 shell.
+
+```sh
+brew tap artgurianov/tap
+brew trust --formula artgurianov/tap/lirci
+brew install artgurianov/tap/lirci
+lirci --version
+```
+
 ## Run the synthetic demo
 
-1. [Provision the dedicated VM](docs/getting-started.md).
-2. In a checkout of this repository, create a Python virtual environment and install the command.
+Clone the release to get the demo workflow and VM template. The commands below use the `lirci` executable installed by Homebrew.
+
+```sh
+git clone --branch v0.1.0 --depth 1 https://github.com/artgurianov/lirci.git lirci-demo
+cd lirci-demo
+```
+
+From `lirci-demo`, [verify the Ubuntu image and provision the dedicated VM](docs/getting-started.md#verify-and-pin-ubuntu).
+
+### Run the workflow and inspect the receipt
+
+Run the five-job workflow from the same directory.
+
+```sh
+(
+set -eu
+lirci doctor
+sha=$(git rev-parse HEAD)
+lirci plan --repo . --sha "$sha" --workflow demo/workflow.yml
+mkdir -p -m 700 .local-ci
+receipt_root=$(mktemp -d .local-ci/demo.XXXXXX)
+lirci run --repo . --sha "$sha" --workflow demo/workflow.yml \
+  --out "$receipt_root/run" --trusted-code --parallel 2
+lirci inspect --repo . --sha "$sha" --workflow demo/workflow.yml \
+  --receipt "$receipt_root/run"
+printf 'Receipt directory: %s\n' "$receipt_root/run"
+)
+```
+
+All five jobs should pass, including the PostgreSQL query and both AMD64 build-and-run jobs. The receipt directory contains `results.json` and per-job logs. Try the [resume example](docs/getting-started.md#resume-an-expected-failure) to see how LIRCI reuses four successful jobs after a synthetic failure.
+
+Use a new private output directory on every attempt. Exit code 0 indicates success, 1 indicates an unsuccessful workload or partial receipt, and 2 indicates a refusal or infrastructure failure.
+
+## Install from source
+
+For a source installation, run these commands from a checkout using Python 3.11 or later. Then use the same `lirci` commands with the virtual environment active.
 
 ```sh
 python3 -m venv .venv
-.venv/bin/python -m pip install .
-.venv/bin/lirci doctor
-sha=$(git rev-parse HEAD)
-mkdir -m 700 .local-ci
-.venv/bin/lirci plan --repo . --sha "$sha" --workflow demo/workflow.yml
-.venv/bin/lirci run --repo . --sha "$sha" --workflow demo/workflow.yml \
-  --out .local-ci/first --trusted-code --parallel 2
+. .venv/bin/activate
+python -m pip install .
 ```
-
-The demo includes a PostgreSQL query and two AMD64 build-and-run jobs. To see the first failure and same-commit retry, follow the [resume example](docs/getting-started.md#resume-an-expected-failure).
-
-Use a new private output directory on every attempt. Exit code 0 indicates success, 1 indicates an unsuccessful workload or partial receipt, and 2 indicates a refusal or infrastructure failure.
 
 ## Reference
 
