@@ -37,7 +37,7 @@ sha=$(git rev-parse HEAD)
 mkdir -p -m 700 .local-ci
 limactl shell --workdir=/tmp local-ci-v01 -- sudo -n mkdir -p /var/lib/local-ci-demo
 limactl shell --workdir=/tmp local-ci-v01 -- sudo -n touch /var/lib/local-ci-demo/fail-on-purpose
-.venv/bin/local-ci-runner run --repo . --sha "$sha" --workflow demo/workflow.yml \
+.venv/bin/lirci run --repo . --sha "$sha" --workflow demo/workflow.yml \
   --out .local-ci/expected-failure --trusted-code --parallel 2
 ```
 
@@ -45,9 +45,9 @@ Remove the flag, then resume on the same commit and with the same VM.
 
 ```sh
 limactl shell --workdir=/tmp local-ci-v01 -- sudo -n rm /var/lib/local-ci-demo/fail-on-purpose
-.venv/bin/local-ci-runner resume --repo . --sha "$sha" --workflow demo/workflow.yml \
+.venv/bin/lirci resume --repo . --sha "$sha" --workflow demo/workflow.yml \
   --receipt .local-ci/expected-failure --out .local-ci/resumed --trusted-code --parallel 2
-.venv/bin/local-ci-runner inspect --repo . --sha "$sha" --workflow demo/workflow.yml \
+.venv/bin/lirci inspect --repo . --sha "$sha" --workflow demo/workflow.yml \
   --receipt .local-ci/resumed --json
 ```
 

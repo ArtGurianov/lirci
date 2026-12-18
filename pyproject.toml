@@ -3,7 +3,7 @@ requires = ["setuptools==82.0.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "local-ci-runner"
+name = "lirci"
 description = "Commit-bound local CI diagnostics for trusted workflows on Apple Silicon"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -11,7 +11,7 @@ dynamic = ["version"]
 dependencies = ["PyYAML==6.0.3"]
 
 [project.scripts]
-local-ci-runner = "localci_command:main"
+lirci = "localci_command:main"
 
 [tool.setuptools]
 packages = ["localci"]

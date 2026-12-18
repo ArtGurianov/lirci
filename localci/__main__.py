@@ -15,8 +15,8 @@ from .source import prove, runner_digest, snapshot, workflow_bytes
 from .workflow import parse
 
 
-def arguments(argv):
-    cli = ArgumentParser(prog="python -m localci", description="Private diagnostic CI, trusted code only")
+def arguments(argv, prog):
+    cli = ArgumentParser(prog=prog, description="Private diagnostic CI, trusted code only")
     cli.add_argument("--version", action="version", version=__version__)
     group = cli.add_subparsers(dest="action", required=True)
     doctor = group.add_parser("doctor", help="probe the dedicated Lima VM; does not execute workflow jobs")
@@ -45,8 +45,8 @@ def emit(value):
     print(json.dumps(value, indent=2, ensure_ascii=True))
 
 
-def main(argv=None, backend_factory=Lima):
-    args = arguments(argv)
+def main(argv=None, backend_factory=Lima, *, prog=None):
+    args = arguments(argv, prog or "python -m localci")
     try:
         if args.action == "doctor":
             runtime = backend_factory()
@@ -110,7 +110,7 @@ def main(argv=None, backend_factory=Lima):
                 return 2
             return 0 if complete and all(r["status"] == "pass" for r in rows.values()) else 1
     except (Refused, OSError, subprocess.SubprocessError) as error:
-        print(f"local-ci: {error}", file=sys.stderr)
+        print(f"{prog or 'local-ci'}: {error}", file=sys.stderr)
         return 2
 
 

@@ -1,4 +1,6 @@
-# Local CI Runner
+# LIRCI
+
+Local, Isolated, Resumable CI.
 
 Run a restricted GitHub Actions workflow against an exact local Git commit on Apple Silicon. Jobs execute in a dedicated, plain ARM64 Ubuntu VM managed by Lima. Private receipts let you resume successful jobs on the same commit and compatible runtime.
 
@@ -12,11 +14,11 @@ The runner is for trusted commits and diagnostic use. Workflows can control the 
 ```sh
 python3 -m venv .venv
 .venv/bin/python -m pip install .
-.venv/bin/local-ci-runner doctor
+.venv/bin/lirci doctor
 sha=$(git rev-parse HEAD)
 mkdir -m 700 .local-ci
-.venv/bin/local-ci-runner plan --repo . --sha "$sha" --workflow demo/workflow.yml
-.venv/bin/local-ci-runner run --repo . --sha "$sha" --workflow demo/workflow.yml \
+.venv/bin/lirci plan --repo . --sha "$sha" --workflow demo/workflow.yml
+.venv/bin/lirci run --repo . --sha "$sha" --workflow demo/workflow.yml \
   --out .local-ci/first --trusted-code --parallel 2
 ```
 
