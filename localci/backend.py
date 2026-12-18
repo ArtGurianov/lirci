@@ -1,0 +1,268 @@
+"""macOS Apple Silicon → dedicated plain Lima VM → VM-local rootful Docker."""
+from contextlib import contextmanager
+import fcntl
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import selectors
+import shlex
+import shutil
+import signal
+import subprocess
+import time
+import uuid
+
+import yaml
+
+from .isolation import host_shares, resource_namespace
+from .model import Refused, canonical, digest
+from .receipt import LOG_LIMIT, private_dir, write_atomic
+from .workflow import Loader
+
+LIMA_HOME = ".local-ci-runner-lima"
+INSTANCE = "local-ci-v01"
+PATH = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+MAX_SCRIPT = 48_000
+IMAGE_ROOT = "https://cloud-images.ubuntu.com/"
+PROFILE_FIELDS = {"arch", "vmType", "plain", "mounts", "containerd", "ssh",
+                  "images", "cpus", "memory", "disk", "provision"}
+
+
+def bounded(argv, env, seconds, limit, stdin=None):
+    """Read only fixed framing + bounded stream; never unpack guest archives on the host."""
+    begin = time.monotonic()
+    data = bytearray()
+    with subprocess.Popen(argv, env=env, stdin=stdin if stdin is not None else subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          start_new_session=True) as proc:
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(proc.stdout, selectors.EVENT_READ)
+                while True:
+                    remain = begin + seconds - time.monotonic()
+                    if remain <= 0 or not selector.select(remain):
+                        raise Refused("BACKEND_WATCHDOG")
+                    block = os.read(proc.stdout.fileno(), min(64 * 1024, limit + 1 - len(data)))
+                    if not block:
+                        break
+                    data.extend(block)
+                    if len(data) > limit:
+                        raise Refused("BACKEND_LOG_LIMIT")
+            remain = begin + seconds - time.monotonic()
+            return proc.wait(timeout=max(0.01, remain)), bytes(data)
+        except subprocess.TimeoutExpired as error:
+            raise Refused("BACKEND_WATCHDOG") from error
+        finally:
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired as error:
+                    raise Refused("BACKEND_LOCAL_STOP_UNCONFIRMED") from error
+
+
+def profile(data):
+    try:
+        # Keep the effective local instance config no more permissive than the private template.
+        if len(data) > 32768 or any(isinstance(t, (yaml.tokens.AliasToken, yaml.tokens.AnchorToken,
+                yaml.tokens.TagToken)) for t in yaml.scan(data)):
+            raise Refused("LIMA_CONFIG_REFUSED")
+        doc = yaml.load(data, Loader=Loader)
+    except (yaml.YAMLError, RecursionError) as error:
+        raise Refused("LIMA_CONFIG_REFUSED") from error
+    if (type(doc) is not dict or doc.keys() != PROFILE_FIELDS or doc["arch"] != "aarch64"
+            or doc["vmType"] != "vz" or doc["plain"] is not True or doc["mounts"] != []
+            or doc["ssh"] != {"forwardAgent": False, "loadDotSSHPubKeys": False}
+            or doc["containerd"] != {"system": False, "user": False}):
+        raise Refused("LIMA_CONFIG_REFUSED: use the dedicated plain no-mount template")
+    # Python equality allows 0 == False; check schema explicitly.
+    if any(v is not False for key in ("ssh", "containerd") for v in doc[key].values()):
+        raise Refused("LIMA_CONFIG_REFUSED")
+    rows = doc["images"]
+    if (type(rows) is not list or len(rows) != 1 or type(rows[0]) is not dict
+            or rows[0].keys() != {"location", "arch", "digest"}):
+        raise Refused("LIMA_PIN_REQUIRED")
+    image = rows[0]
+    if (type(image["location"]) is not str or not image["location"].startswith(IMAGE_ROOT)
+            or image["arch"] != "aarch64" or type(image["digest"]) is not str
+            or not re.fullmatch(r"sha256:[0-9a-f]{64}", image["digest"])):
+        raise Refused("LIMA_PIN_REQUIRED")
+    return doc
+
+
+def workload(job, attempt):
+    command = []
+    for step in job.steps:
+        if step.run is None:
+            continue  # verified checkout was the exact pinned archive, before the first step
+        args = shlex.join([*("=".join(kv) for kv in {**job.env, **step.env}.items()),
+                           "/bin/bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", step.run])
+        command.append("printf '%s\\n' " + shlex.quote("[local-ci] " + step.name))
+        command.append("env " + args)
+    script = "set -euo pipefail\n" + "\n".join(command) + "\n"
+    nonce = uuid.uuid4().hex
+    outer = (
+        "set -eu\n"
+        "umask 077\n"
+        "jobdir=$(mktemp -d /tmp/localci.XXXXXXXX)\n"
+        "trap 'rm -rf -- \"$jobdir\"' EXIT\n"
+        "mkdir \"$jobdir/source\" \"$jobdir/home\"\n"
+        "tar -xf - -C \"$jobdir/source\" --no-same-owner --no-same-permissions\n"
+        "cd \"$jobdir/source\"\n"
+        "set +e\n"
+        f"env -i PATH={PATH} HOME=\"$jobdir/home\" TMPDIR=\"$jobdir\" LC_ALL=C "
+        f"LOCAL_CI_RESOURCE={resource_namespace(attempt, job.id)} "
+        f"timeout -k 10s {job.seconds}s /bin/bash --noprofile --norc -c {shlex.quote(script)} </dev/null\n"
+        "rc=$?\n"
+        "set -e\n"
+        "cd /\n"
+        "rm -rf -- \"$jobdir\"\n"
+        "trap - EXIT\n"
+        f"printf '\\nLOCALCI_END_{nonce}:%s\\n' \"$rc\"\n"
+        "exit 0\n"
+    )
+    if len(outer.encode("utf-8")) > MAX_SCRIPT:
+        raise Refused("WORKLOAD_COMMAND_LIMIT")
+    return outer, nonce
+
+
+PROBE = """set -eu
+for tool in bash git tar timeout docker qemu-x86_64-static curl; do command -v "$tool" >/dev/null; done
+test "$(uname -m)" = aarch64
+test -z "${SSH_AUTH_SOCK-}"
+printf '%s\\n' LOCALCI_PROBE_V1
+cat /etc/machine-id
+test "$(sudo -n stat -c '%u' /run/docker.sock)" = 0
+test -S /run/docker.sock
+sudo -n env -i PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin docker --host unix:///run/docker.sock info --format '{{json .}}'
+sudo -n env -i PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin docker --host unix:///run/docker.sock buildx version
+printf '%s\\n' LOCALCI_MOUNTS
+cat /proc/1/mounts
+"""
+
+
+def check_probe(raw):
+    try:
+        marker, machine, details, buildx, mount_marker, mounts = raw.decode("utf-8").split("\n", 5)
+        info = json.loads(details)
+        if (marker != "LOCALCI_PROBE_V1" or mount_marker != "LOCALCI_MOUNTS" or
+                not re.fullmatch(r"[a-f0-9]{32}", machine) or type(info) is not dict
+                or info.get("OSType") != "linux" or info.get("OperatingSystem") == "Docker Desktop"
+                or info.get("Architecture") not in {"aarch64", "arm64"} or not mounts
+                or not buildx.startswith("github.com/docker/buildx")
+                or not info.get("ID") or not info.get("ServerVersion")
+                or any("rootless" in str(x) for x in info.get("SecurityOptions", []))
+                or host_shares(mounts) or not any(len(line.split()) >= 3 and line.split()[1] == "/"
+                                                for line in mounts.splitlines())):
+            raise Refused("LIMA_RUNTIME_REFUSED: expected Linux aarch64, rootful Docker and no host shares")
+        return {"guest": machine, "daemon": info["ID"], "docker": info["ServerVersion"],
+                "uname": info.get("KernelVersion"), "buildx": buildx}
+    except (UnicodeError, ValueError, TypeError) as error:
+        if isinstance(error, Refused):
+            raise
+        raise Refused("LIMA_PROBE_FORMAT") from error
+
+
+class Lima:
+    def __init__(self):
+        if platform.system() != "Darwin" or platform.machine() != "arm64":
+            raise Refused("BACKEND_UNAVAILABLE: use native Apple Silicon macOS")
+        self.command = shutil.which("limactl")
+        if not self.command:
+            raise Refused("BACKEND_UNAVAILABLE: limactl not found")
+        self.home = Path.home() / LIMA_HOME
+        self.dirty = self.home / "interrupted"
+        self.env = {"HOME": str(Path.home()), "LIMA_HOME": str(self.home),
+                    "PATH": os.environ.get("PATH", PATH), "LC_ALL": "C"}
+        self.fingerprint = None
+
+    def execute(self, script, seconds, limit, stdin=None):
+        return bounded([self.command, "shell", "--workdir=/tmp", INSTANCE, "--",
+                        "/bin/bash", "--noprofile", "--norc", "-c", script],
+                       self.env, seconds, limit, stdin)
+
+    def verify(self):
+        with private_dir(self.home):
+            if os.path.lexists(self.dirty):
+                raise Refused("LIMA_PREVIOUS_RUN_UNCLEAN: follow the documented recovery procedure")
+            config = self.home / "_config"
+            for name in ("default.yaml", "override.yaml"):
+                if os.path.lexists(config / name):
+                    raise Refused("LIMA_GLOBAL_OVERRIDE_REFUSED")
+            instance = self.home / INSTANCE
+            meta = instance.lstat()
+            if instance.is_symlink() or meta.st_uid != os.getuid():
+                raise Refused("LIMA_INSTANCE_REFUSED")
+            fd = os.open(instance, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                # Lima may write this non-secret configuration mode 0644 inside private LIMA_HOME.
+                in_fd = os.open("lima.yaml", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+                with os.fdopen(in_fd, "rb") as stream:
+                    import stat
+                    info = os.fstat(stream.fileno())
+                    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+                        raise Refused("LIMA_CONFIG_REFUSED")
+                    config_data = stream.read(32769)
+            finally:
+                os.close(fd)
+            profile(config_data)
+        code, version = bounded([self.command, "--version"], self.env, 10, 4096)
+        if code:
+            raise Refused("LIMA_VERSION_UNAVAILABLE")
+        version_match = re.search(rb"\b(\d+)\.(\d+)\.(\d+)\b", version)
+        if not version_match or int(version_match[1]) != 2:
+            raise Refused("LIMA_VERSION_UNSUPPORTED: use Lima 2.x")
+        code, output = self.execute(PROBE, 30, 128 * 1024)
+        if code:
+            raise Refused("LIMA_PROBE_FAILED: check the VM and provisioning; see acceptance docs")
+        runtime = check_probe(output)
+        value = {"runtime": runtime, "lima": version.decode("ascii").strip(),
+                 "config_sha256": digest(config_data), "instance": INSTANCE}
+        self.fingerprint = digest(canonical(value))
+        return value
+
+    @contextmanager
+    def lease(self):
+        with private_dir(self.home) as directory:
+            fd = os.open("runner.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+                         mode=0o600, dir_fd=directory)
+            try:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError as error:
+                    raise Refused("LIMA_BUSY") from error
+                self.verify()
+                write_atomic(self.home, self.dirty.name, b"An attempt may still be active. Read docs.\n")
+                finished = []
+                try:
+                    yield finished
+                finally:
+                    if finished == [True]:
+                        os.unlink(self.dirty)
+                        os.fsync(directory)
+            finally:
+                os.close(fd)
+
+    def run(self, job, attempt, source):
+        begin = time.monotonic()
+        command, key = workload(job, attempt)
+        try:
+            with source.open("rb") as stream:
+                code, data = self.execute(command, job.seconds + 40, LOG_LIMIT + 128, stream)
+            mark = ("\nLOCALCI_END_" + key + ":").encode()
+            log, delimiter, suffix = data.rpartition(mark)
+            if code or not delimiter or not re.fullmatch(rb"(0|[1-9][0-9]{0,2})\n", suffix):
+                raise Refused("BACKEND_RESULT_UNCONFIRMED")
+            actual = int(suffix)
+            if actual >= 128 or actual in {124, 125} or len(log) > LOG_LIMIT:
+                raise Refused("BACKEND_TIMEOUT_OR_INVALID_RESULT")
+            return ("pass" if actual == 0 else "fail", actual, log,
+                    int((time.monotonic() - begin) * 1000))
+        except (Refused, OSError) as error:
+            msg = ("[local-ci infrastructure] " + str(error)).encode()[:LOG_LIMIT]
+            return ("infra", 125, msg, int((time.monotonic() - begin) * 1000))

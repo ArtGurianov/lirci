@@ -1,0 +1,32 @@
+name: Private runner synthetic acceptance
+on: workflow_dispatch
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          bash -n demo/smoke.sh
+          grep -q '^ARG BASE_IMAGE' demo/Dockerfile
+  postgres:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - run: bash demo/smoke.sh postgres
+  image:
+    runs-on: ubuntu-latest
+    needs: lint
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [core, extra]
+    steps:
+      - run: bash demo/smoke.sh amd64
+        env:
+          DEMO_BUILD_MODE: "${{ matrix.mode }}"
+  smoke:
+    runs-on: ubuntu-latest
+    needs: [lint, postgres, image]
+    steps:
+      - run: bash demo/smoke.sh final

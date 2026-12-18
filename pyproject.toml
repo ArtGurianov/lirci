@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools==82.0.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "local-ci-runner"
+description = "Commit-bound local CI diagnostics for trusted workflows on Apple Silicon"
+readme = "README.md"
+requires-python = ">=3.11"
+dynamic = ["version"]
+dependencies = ["PyYAML==6.0.3"]
+
+[project.scripts]
+local-ci-runner = "localci_command:main"
+
+[tool.setuptools]
+packages = ["localci"]
+py-modules = ["localci_command"]
+
+[tool.setuptools.dynamic]
+version = {attr = "localci.__version__"}

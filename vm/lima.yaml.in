@@ -1,0 +1,28 @@
+# Render the two placeholders from an owner-verified Ubuntu aarch64 image.
+arch: aarch64
+vmType: vz
+plain: true
+mounts: []
+containerd:
+  system: false
+  user: false
+ssh:
+  forwardAgent: false
+  loadDotSSHPubKeys: false
+images:
+  - location: "https://cloud-images.ubuntu.com/@IMMUTABLE_IMAGE_PATH@"
+    arch: aarch64
+    digest: "sha256:@IMAGE_SHA256@"
+cpus: 4
+memory: "8GiB"
+disk: "40GiB"
+provision:
+  - mode: system
+    script: |
+      #!/bin/bash
+      set -eux
+      export DEBIAN_FRONTEND=noninteractive
+      apt-get update
+      apt-get install -y --no-install-recommends docker.io docker-buildx qemu-user-static curl git
+      systemctl enable --now docker
+      systemctl restart systemd-binfmt
