@@ -7,6 +7,8 @@ import sys
 import uuid
 
 from . import __version__
+from . import attestation
+from . import publisher
 from .backend import Lima, workload
 from .model import Refused, digest, exact_plan_id
 from .receipt import export_verified, verify
@@ -21,6 +23,8 @@ def arguments(argv, prog):
     group = cli.add_subparsers(dest="action", required=True)
     doctor = group.add_parser("doctor", help="probe the dedicated Lima VM; does not execute workflow jobs")
     doctor.add_argument("--json", action="store_true")
+    attestation.add_arguments(group.add_parser("attest", help="evaluate an offline fresh-run policy"))
+    publisher.add_arguments(group.add_parser("publish-check", help="publish an advisory GitHub check"))
     for action in ("plan", "run", "resume", "inspect"):
         sub = group.add_parser(action)
         sub.add_argument("--repo", type=Path, default=Path("."))
@@ -48,6 +52,13 @@ def emit(value):
 def main(argv=None, backend_factory=Lima, *, prog=None):
     args = arguments(argv, prog or "python -m localci")
     try:
+        if args.action == "attest":
+            decision, code = attestation.dispatch(args, backend_factory)
+            emit(decision)
+            return code
+        if args.action == "publish-check":
+            emit(publisher.dispatch(args))
+            return 0
         if args.action == "doctor":
             runtime = backend_factory()
             value = runtime.verify()

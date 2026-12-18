@@ -1,2 +1,2 @@
-"""Local CI Runner: private v0.1, diagnostic only."""
-__version__ = "0.1.0"
+"""LIRCI local CI and offline policy evaluation."""
+__version__ = "0.2.0"

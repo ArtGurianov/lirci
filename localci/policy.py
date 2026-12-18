@@ -1,0 +1,97 @@
+"""Versioned policy and trusted candidate inputs for the offline pilot."""
+
+from hashlib import file_digest
+from pathlib import Path
+import re
+import subprocess
+import tarfile
+
+from .model import HEX256, SHA1, Refused, exact_plan_id
+from .receipt import JOB, load_unique, private_dir, read_at
+from .source import git, git_env, workflow_path
+
+
+def require(condition, reason):
+    if not condition:
+        raise Refused(reason)
+
+
+def fields(value, expected, reason):
+    require(type(value) is dict and value.keys() == set(expected.split()), reason)
+
+
+def matches(pattern, value):
+    return type(value) is str and pattern.fullmatch(value) is not None
+
+
+def read_document(path):
+    with private_dir(path.parent) as directory:
+        return load_unique(read_at(directory, path.name, 64 * 1024))
+
+
+def path_is_relative(value):
+    return (matches(re.compile(r"[A-Za-z0-9._/-]{1,255}"), value)
+            and all(part not in {"", ".", "..", ".git"} for part in value.split("/")))
+
+
+def load_policy(path):
+    policy = read_document(path)
+    reason = "POLICY_SCHEMA"
+    fields(policy, "schema repository workflow execution required_jobs protected_paths max_age_seconds", reason)
+    require(type(policy["schema"]) is int and policy["schema"] == 1, reason)
+    repo, workflow, runtime = (policy[key] for key in ("repository", "workflow", "execution"))
+    fields(repo, "provider id target_branch", reason)
+    fields(workflow, "path sha256 plan_sha256", reason)
+    fields(runtime, "runner_sha256 backend_sha256", reason)
+    require(repo["provider"] == "github" and type(repo["id"]) is int and repo["id"] > 0
+            and path_is_relative(repo["target_branch"]), reason)
+    require(type(workflow["path"]) is str, reason)
+    workflow_path(workflow["path"])
+    require(all(matches(HEX256, value) for value in (workflow["sha256"], workflow["plan_sha256"],
+            runtime["runner_sha256"], runtime["backend_sha256"])), reason)
+    jobs = policy["required_jobs"]
+    require(type(jobs) is list and jobs and all(matches(JOB, job) for job in jobs)
+            and len(set(jobs)) == len(jobs), reason)
+    paths = policy["protected_paths"]
+    require(type(paths) is dict and paths and all(path_is_relative(name) and matches(HEX256, checksum)
+            for name, checksum in paths.items()), reason)
+    age = policy["max_age_seconds"]
+    require(type(age) is int and 1 <= age <= 86_400, reason)
+    return policy
+
+
+def load_candidate(path, policy, now):
+    candidate = read_document(path)
+    reason = "CANDIDATE_SCHEMA"
+    fields(candidate, "schema repository_id target_branch pull_request head_sha base_sha observed_at", reason)
+    require(type(candidate["schema"]) is int and candidate["schema"] == 1
+            and type(candidate["repository_id"]) is int and type(candidate["pull_request"]) is int
+            and candidate["pull_request"] > 0 and type(candidate["observed_at"]) is int
+            and all(matches(SHA1, candidate[key]) for key in ("head_sha", "base_sha")), reason)
+    repo = policy["repository"]
+    require(candidate["repository_id"] == repo["id"] and candidate["target_branch"] == repo["target_branch"],
+            "CANDIDATE_TARGET_MISMATCH")
+    require(0 <= now - candidate["observed_at"] <= policy["max_age_seconds"], "STALE_CANDIDATE_SNAPSHOT")
+    return {key: value for key, value in candidate.items() if key != "observed_at"}
+
+
+def require_external_inputs(repo, *paths):
+    top = subprocess.check_output(git(repo, "rev-parse", "--show-toplevel"), env=git_env(), timeout=15)
+    root = Path(top.decode().rstrip("\n")).resolve()
+    require(all(not path.resolve().is_relative_to(root) for path in paths), "TRUSTED_INPUT_INSIDE_CANDIDATE")
+
+
+def verify_plan(policy, plan, identity, source):
+    workflow = policy["workflow"]
+    require(identity["workflow_sha256"] == workflow["sha256"], "POLICY_WORKFLOW_MISMATCH")
+    require(exact_plan_id(plan) == workflow["plan_sha256"], "POLICY_PLAN_MISMATCH")
+    require(identity["runner_sha256"] == policy["execution"]["runner_sha256"], "POLICY_RUNNER_MISMATCH")
+    require(set(policy["required_jobs"]) <= {job.id for job in plan.jobs}, "POLICY_REQUIRED_JOB_MISSING")
+    # Inspect the bytes delivered to the guest, including Git archive attributes.
+    with tarfile.open(source, mode="r:") as archive:
+        for path, checksum in policy["protected_paths"].items():
+            members = [member for member in archive.getmembers() if member.name == path]
+            require(len(members) == 1 and members[0].isfile(), "POLICY_PROTECTED_PATH_MISMATCH")
+            with archive.extractfile(members[0]) as stream:
+                # The existing snapshot caps the entire archive at 256 MiB.
+                require(file_digest(stream, "sha256").hexdigest() == checksum, "POLICY_PROTECTED_PATH_MISMATCH")

@@ -1,10 +1,12 @@
 # LIRCI
 
-Local, Isolated, Resumable CI.
+Resumable local CI with policy-verified results and GitHub Checks integration.
 
 Run a restricted GitHub Actions workflow against an exact local Git commit on Apple Silicon. Jobs execute in a dedicated, plain ARM64 Ubuntu VM managed by Lima. Private receipts let you resume successful jobs on the same commit and compatible runtime.
 
 The runner is for trusted commits and diagnostic use. Workflows can control the guest Docker daemon, so review the full commit and its dependencies before using --trusted-code. The workflow parser refuses unsupported syntax.
+
+Run and resume locally without a GitHub account. With a GitHub App, you can publish an [advisory check](docs/ADVISORY-PUBLISH.md) from a fresh policy-verified run. Neither workflow requires a paid GitHub subscription. See the [trust model](docs/TRUST.md) for what the receipts establish.
 
 ## Install with Homebrew
 
@@ -22,7 +24,7 @@ lirci --version
 Clone the release to get the demo workflow and VM template. The commands below use the `lirci` executable installed by Homebrew.
 
 ```sh
-git clone --branch v0.1.0 --depth 1 https://github.com/artgurianov/lirci.git lirci-demo
+git clone --branch "v$(lirci --version)" --depth 1 https://github.com/artgurianov/lirci.git lirci-demo
 cd lirci-demo
 ```
 
@@ -66,6 +68,8 @@ python -m pip install .
 
 - [Supported workflow syntax](docs/GRAMMAR.md)
 - [VM trust model and interrupted-run recovery](docs/TRUST.md)
+- [Offline fresh-run policy](docs/OFFLINE-ATTESTATION.md)
+- [Advisory GitHub Checks](docs/ADVISORY-PUBLISH.md)
 - [Synthetic demo inputs](demo/README.md)
 - [Benchmark protocol](docs/BENCHMARK.md)
 
