@@ -1,6 +1,6 @@
 # Reviewed project workflows
 
-`lirci compat` plans and runs a bounded subset of a project's existing workflow. It uses the LIRCI scheduler and one common step worker. The project keeps its workflow, toolchain image, and release policy. This is a private diagnostic execution path.
+`lirci compat` plans and runs a bounded subset of a project's existing workflow. It uses the LIRCI scheduler and one common step worker. The project keeps its workflow, toolchain image, and release policy. The `compat` commands provide private diagnostics. A schema 2 policy can use the same worker for authorized execution.
 
 ## Project adapter
 
@@ -23,7 +23,7 @@ Place the adapter JSON below `scripts/ci-local/` in a separately reviewed launch
 }
 ```
 
-Preload the approved images in the dedicated VM. The controller accepts a pinned OCI reference or an exact local Docker image ID. The Dockerfile remains in the project so project-specific tools and OS packages can vary. The worker expects Bash, Git, Python with PyYAML, and the declared tool paths in the image. Service port mapping uses `socat` on worker loopback.
+Preload the approved images in the dedicated VM. The controller accepts a pinned OCI reference or an exact local Docker image ID. The Dockerfile remains in the project so project-specific tools and OS packages can vary. The worker expects Bash, Git, Python with PyYAML, and the declared tool paths in the image. Service port mapping uses `socat` on worker loopback. `actions/setup-python` checks the version of `/opt/py/bin/python` before putting it on `PATH`.
 
 `guest_docker` grants access to the private VM's Docker daemon for trusted image build and smoke suites. `resource_label` must match any project-side Docker shim so nested containers can be accounted for. The default puts each job on a separate guest Docker bridge. Explicitly set `tools.vm_loopback_jobs` only for existing jobs that require the guest VM loopback for Docker smoke tests. Such jobs share the guest network and require compatible port assignments. Use separate VMs for workloads of different trust.
 
@@ -41,8 +41,23 @@ lirci compat inspect --repo . --head "$head" --base "$base" --launcher "$reviewe
 
 The plan records the full source context, validated steps, expanded matrix values, job dependencies, and workflow and adapter digests. Attempt directories, ports, and resource names are runtime details. Use `--event` and `--base-ref` to represent the observed candidate. Hosted filters and concurrency settings remain at the provider. There is no implicit provider access and image pushes are refused.
 
-Conditions depending on job outputs or results are evaluated after their prerequisites finish. Outputs from a matrix group must agree across successful cases before a consumer uses them. Receipts distinguish a conditional skip from a dependency block or a job failure.
+Conditions depending on job outputs or results are evaluated after their prerequisites finish. Outputs from a matrix group must agree across successful cases before a consumer uses them. Receipts distinguish a conditional skip from a dependency block or a job failure. Failure handlers can read outputs written before a step failed. Dependent jobs explicitly configured to run after failure can read the job outputs of a failed single case.
 
 Outputs and artifacts are tied to the job result in the host receipt. The host checks file names, byte counts and digests before materializing directly declared dependencies in the next job's `LIRCI_INPUT_ARTIFACTS` directory. Resume verifies the entire parent before execution. It reuses only explicitly allowed successful cases and reruns dependents of executed prerequisites. Every re-executed case gets a fresh checkout and fresh services. Downloads and immutable Docker layers can use the separate guest cache. Keep `reuse` empty until the inputs of each admitted job have been reviewed.
 
-The compatibility receipt is diagnostic. The standard `attest` CLI and existing project release consumers have separate authorization and evidence formats.
+## Attest a reviewed workflow
+
+Add `compat` to a [schema 2 policy](ATTESTED-RESUME.md). For example, use the following value to select a reviewed launcher and its adapter.
+
+```json
+{
+  "launcher": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "adapter": "scripts/ci-local/lirci.json"
+}
+```
+
+Generate `lirci compat plan` with the candidate head and base, the policy launcher, `--event pull_request`, and the candidate target branch as `--base-ref`. Use `identity_without_runtime.workflow_sha256` and `identity_without_runtime.plan_sha256` in the policy workflow, and pin the runner and backend as usual. This authorizes execution from the candidate head. Protected paths are checked against regular files in that Git commit.
+
+List job IDs that must pass in `required_jobs`. A conditional skip is allowed for other jobs when the verified dependency results authorize it. A failure or blocked job always prevents eligibility. A job is eligible for reuse only when both the adapter and the policy allow it and its dependencies are reused from the same authorized parent.
+
+Use the existing `lirci attest run`, `lirci attest resume`, `lirci attest evidence`, and `lirci attest verify` commands. Each run or resume obtains a new authorization. The private controller ledger seals job details and artifact bytes with the evidence. The policy byte limit covers these bytes as well as logs and receipt metadata. A diagnostic `compat` receipt cannot be used as an attested parent.

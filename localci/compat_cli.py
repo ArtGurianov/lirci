@@ -9,12 +9,12 @@ from . import compat
 from .case_runtime import Runtime, git_bundle
 from .cases import Cases
 from .model import Job, Plan, Refused, canonical, digest, pinned_image
+from .policy import COMPAT_ADAPTER_PATH
 from .receipt import load_unique, verify
 from .scheduler import schedule
 from .source import git, git_env, prove, runner_digest, workflow_bytes
 
 IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
-ADAPTER_PATH = re.compile(r"scripts/ci-local/[a-zA-Z0-9._-]{1,100}\.json")
 
 
 def add_arguments(parser):
@@ -37,11 +37,12 @@ def add_arguments(parser):
             sub.add_argument("--receipt", type=Path, required=True)
 
 
-def git_read(repo, sha, path, limit=64 * 1024):
+def git_read(repo, sha, path, limit=64 * 1024, *, allow_empty=False):
     name = f"{sha}:{path}"
     size = int(subprocess.check_output(git(repo, "cat-file", "-s", name), env=git_env(), timeout=12))
-    if not 0 < size <= limit:
-        raise Refused("COMPAT_LAUNCHER_FILE_SIZE")
+    minimum = 0 if allow_empty else 1
+    if not minimum <= size <= limit:
+        raise Refused("COMPAT_GIT_FILE_SIZE")
     return subprocess.check_output(git(repo, "cat-file", "blob", name), env=git_env(), timeout=12)
 
 
@@ -50,7 +51,7 @@ def image(value):
 
 
 def read_config(args):
-    if not ADAPTER_PATH.fullmatch(args.adapter):
+    if not COMPAT_ADAPTER_PATH.fullmatch(args.adapter):
         raise Refused("COMPAT_ADAPTER_PATH")
     prove(args.repo, args.launcher, None)
     raw = git_read(args.repo, args.launcher, args.adapter)

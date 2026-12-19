@@ -1,8 +1,12 @@
+import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from localci import attachments, compat
+from localci import attachments, compat, worker
 from localci.cases import Cases, aggregate
 from localci.model import Refused, canonical, digest
 
@@ -94,3 +98,97 @@ class CompatibilityTests(unittest.TestCase):
         for name in ("../escape", "/out/file", "part/../../secret", "part//name", "part/."):
             with self.assertRaisesRegex(Refused, "ARTIFACT_PATH_INVALID"):
                 attachments.safe_name(name)
+
+
+class CompatibilityWorkerTests(unittest.TestCase):
+    def setUp(self):
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        self.root = Path(root.name)
+        self.repo = self.root / "checkout"
+        self.repo.mkdir()
+        self.git("init", "-q")
+        self.git("-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", "-c", "user.name=Worker Test",
+                 "-c", "user.email=ci@example.invalid", "commit", "--allow-empty", "-qm", "Synthetic")
+        self.sha = self.git("rev-parse", "HEAD")
+
+    def git(self, *args):
+        return subprocess.check_output(["git", "-C", str(self.repo), *args], text=True).strip()
+
+    def run_worker(self, raw, *, python=()):
+        compiled = compat.plan(raw, {"node": [], "python": list(python)}, head=self.sha, base=self.sha,
+                               event="pull_request", base_ref="main")
+        case = {"node": compiled["jobs"][0], "source": compiled["source"], "needs": {}}
+        out = self.root / "out"
+        return worker.run(case, self.repo.resolve(), out, self.root / "tmp", environment=dict(os.environ))
+
+    def test_setup_python_checks_the_baked_interpreter(self):
+        bin_dir = self.root / "python-bin"
+        bin_dir.mkdir()
+        (bin_dir / "python").symlink_to(sys.executable)
+        actual = f"{sys.version_info.major}.{sys.version_info.minor}"
+        wrong = f"{sys.version_info.major}.{sys.version_info.minor + 1}"
+        raw = b"""name: interpreter
+on: pull_request
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '%s'
+      - run: test "$(command -v python)" = '%s/python'
+"""
+        with patch.object(worker, "PYTHON_BIN", bin_dir):
+            good = self.run_worker(raw % (actual.encode(), os.fsencode(bin_dir)), python=[actual])
+            self.assertEqual([step["status"] for step in good["steps"]], ["pass", "pass"])
+            (self.root / "out").rename(self.root / "first-out")
+            (self.root / "tmp").rename(self.root / "first-tmp")
+            bad = self.run_worker(raw % (wrong.encode(), os.fsencode(bin_dir)), python=[wrong])
+        self.assertEqual([step["status"] for step in bad["steps"]], ["fail", "skipped"])
+        self.assertIn(f"WORKER_PYTHON_VERSION_MISMATCH: expected {wrong}, found {actual}",
+                      (self.root / "out" / "worker.log").read_text())
+
+    def test_paths_take_precedence_in_reverse_write_order_across_steps(self):
+        result = self.run_worker(b"""name: path order
+on: pull_request
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          printf '%s\\n' /first /second >> "$GITHUB_PATH"
+      - run: |
+          test "${PATH%%:*}" = /second
+          test ! -s "$GITHUB_PATH"
+          printf '%s\\n' /third /first >> "$GITHUB_PATH"
+      - run: |
+          case "$PATH" in
+            /first:/third:/second:*) ;;
+            *) exit 88 ;;
+          esac
+""")
+        self.assertEqual([step["status"] for step in result["steps"]], ["pass"] * 3)
+
+    def test_failure_handlers_see_outputs_written_before_step_exit(self):
+        result = self.run_worker(b"""name: step output after failure
+on: pull_request
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      outcome: ${{ steps.first.outputs.outcome }}
+    steps:
+      - id: first
+        run: |
+          printf 'outcome=partial\\n' >> "$GITHUB_OUTPUT"
+          exit 42
+      - if: failure() && steps.first.outputs.outcome == 'partial'
+        env:
+          OBSERVED: ${{ steps.first.outputs.outcome }}
+        run: test "$OBSERVED" = partial
+""")
+        self.assertEqual([step["status"] for step in result["steps"]], ["fail", "pass"])
+        self.assertEqual(result["outputs"], {"outcome": "partial"})
+        self.assertEqual(aggregate("check", [result]),
+                         {"status": "failure", "outputs": {"outcome": "partial"}})

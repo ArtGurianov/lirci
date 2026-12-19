@@ -21,7 +21,7 @@ def job_details(data, jid, state):
     require(data["job"] == jid and data["status"] == state, "CASE_RESULT_MISMATCH")
     require(type(data["steps"]) is list and len(data["steps"]) <= 128 and all(
         type(row) is dict and row.keys() == {"step", "status"} and type(row["step"]) is str
-        and len(row["step"]) <= 512 and row["status"] in {"pass", "fail", "skipped"} for row in data["steps"]
+        and len(row["step"]) <= 512 and type(row["status"]) is str and row["status"] in {"pass", "fail", "skipped"} for row in data["steps"]
     ), "CASE_STEPS_INVALID")
     outputs = data["outputs"]
     require(type(outputs) is dict and len(outputs) <= 64 and len(canonical(outputs)) <= OUTPUT_LIMIT and all(
@@ -32,7 +32,7 @@ def job_details(data, jid, state):
     if state in {"blocked", "skipped", "infra"}:
         require(not data["steps"] and not outputs and not artifacts, "CASE_UNEXECUTED_DATA")
     elif state == "fail":
-        require(not outputs and any(item["status"] == "fail" for item in data["steps"]), "CASE_FAILURE_DATA")
+        require(any(item["status"] == "fail" for item in data["steps"]), "CASE_FAILURE_DATA")
     else:
         require(all(item["status"] != "fail" for item in data["steps"]), "CASE_SUCCESS_DATA")
     return data
@@ -41,13 +41,36 @@ def job_details(data, jid, state):
 def aggregate(group, cases):
     states = [STATUSES[row["status"]] for row in cases]
     if "failure" in states:
-        return {"status": "failure", "outputs": {}}
+        outputs = cases[0]["outputs"] if len(cases) == 1 else {}
+        return {"status": "failure", "outputs": outputs}
     outputs = [row["outputs"] for row in cases if row["status"] == "pass"]
     if not outputs:
         return {"status": "skipped", "outputs": {}}
     if any(row != outputs[0] for row in outputs[1:]):
         raise Refused("CASE_MATRIX_OUTPUT_AMBIGUOUS: " + group)
     return {"status": "success", "outputs": outputs[0]}
+
+
+def dependency_inputs(node, details):
+    return {group: aggregate(group, [details[item] for item in ids])
+            for group, ids in node["needs_groups"].items()}
+
+
+def disposition(node, source, details, rows):
+    by_group = dependency_inputs(node, details)
+    states = {name: data["status"] for name, data in by_group.items()}
+    values = {"github.event_name": source["event"], "github.base_ref": source["base_ref"]}
+    values.update({"matrix." + key: item for key, item in node["matrix"].items()})
+    for name, data in by_group.items():
+        values[f"needs.{name}.result"] = data["status"]
+        values.update({f"needs.{name}.outputs.{key}": item for key, item in data["outputs"].items()})
+    if any(rows[dep]["status"] == "infra" for dep in node["needs"]):
+        return "blocked"
+    if node["when"] is None and any(state != "success" for state in states.values()):
+        return "blocked" if "failure" in states.values() else "skipped"
+    if not applies(node["when"], values, states):
+        return "skipped"
+    return None
 
 
 class Cases:
@@ -62,26 +85,10 @@ class Cases:
         self.results = {}
 
     def inputs(self, jid):
-        return {group: aggregate(group, [self.results[item] for item in ids])
-                for group, ids in self.nodes[jid]["needs_groups"].items()}
+        return dependency_inputs(self.nodes[jid], self.results)
 
     def disposition(self, jid, rows):
-        node = self.nodes[jid]
-        source = self.compiled["source"]
-        by_group = self.inputs(jid)
-        states = {name: data["status"] for name, data in by_group.items()}
-        values = {"github.event_name": source["event"], "github.base_ref": source["base_ref"]}
-        values.update({"matrix." + key: item for key, item in node["matrix"].items()})
-        for name, data in by_group.items():
-            values[f"needs.{name}.result"] = data["status"]
-            values.update({f"needs.{name}.outputs.{key}": item for key, item in data["outputs"].items()})
-        if any(rows[dep]["status"] == "infra" for dep in node["needs"]):
-            return "blocked"
-        if node["when"] is None and any(state != "success" for state in states.values()):
-            return "blocked" if "failure" in states.values() else "skipped"
-        if not applies(node["when"], values, states):
-            return "skipped"
-        return None
+        return disposition(self.nodes[jid], self.compiled["source"], self.results, rows)
 
     def execute(self, job, attempt, needs):
         spec = {"source": self.compiled["source"], "node": self.nodes[job.id], "needs": needs}
@@ -95,8 +102,11 @@ class Cases:
         result = self.replay.results[jid]
         self.blobs.mkdir(mode=0o700, exist_ok=True)
         for info in result["artifacts"].values():
-            attachments.publish(attachments.verified(self.replay.blobs, info), self.blobs, info)
+            attachments.publish(self.replay.read_blob(info), self.blobs, info)
         return result
+
+    def read_blob(self, info):
+        return attachments.verified(self.blobs, info)
 
     def record(self, jid, state, details):
         if details is None:
@@ -107,7 +117,7 @@ class Cases:
         return digest(raw)
 
     def validate(self, fd, rows):
-        filenames, files = set(), set()
+        filenames, files = set(), {}
         self.results.clear()
         for jid, node in self.nodes.items():
             if jid not in rows:
@@ -129,11 +139,13 @@ class Cases:
             self.results[jid] = details
             filenames.add(name)
             for info in details["artifacts"].values():
-                if info["sha256"] not in files:
-                    attachments.verified(self.blobs, info)
-                    files.add(info["sha256"])
+                sha, size = info["sha256"], info["size"]
+                if sha not in files:
+                    self.read_blob(info)
+                    files[sha] = size
+                require(files[sha] == size, "ARTIFACT_METADATA_INVALID")
         if files or self.blobs.exists():
             with private_dir(self.blobs) as blob_directory:
-                require(set(os.listdir(blob_directory)) == files, "CASE_UNEXPECTED_BLOB")
+                require(set(os.listdir(blob_directory)) == files.keys(), "CASE_UNEXPECTED_BLOB")
             filenames.add("blobs")
         return filenames

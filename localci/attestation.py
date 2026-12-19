@@ -1,18 +1,23 @@
 """Offline policy evaluation for controller-authorized attempts."""
 
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 import sqlite3
+import subprocess
+from types import SimpleNamespace
 from time import time
 
-from . import evidence
+from . import compat_cli, evidence
+from .case_runtime import Runtime, git_bundle
+from .cases import Cases
 from .backend import workload
 from .intent import insert_intent, issue, read_intent, transaction
-from .model import HEX256, Refused, canonical, digest, exact_plan_id
-from .policy import load_candidate, load_policy, matches, require, require_external_inputs, verify_plan
+from .model import HEX256, Plan, Refused, canonical, digest, exact_plan_id
+from .policy import load_candidate, load_policy, matches, require, require_external_inputs, verify_identity, verify_plan
 from .receipt import ATTEMPT, verify
 from .scheduler import schedule
-from .source import prove, runner_digest, snapshot, workflow_bytes
+from .source import git, git_env, prove, runner_digest, snapshot, workflow_bytes
 from .workflow import parse
 
 
@@ -104,17 +109,51 @@ def evaluate(args, policy, context, clock):
     return decision, 1 if failed else 0
 
 
+@dataclass
+class SealedPlan:
+    plan: Plan
+    identity: dict
+    source: Path
+    compiled: dict | None = None
+    profile: dict | None = None
+
+
+@contextmanager
+def prepared_sealed(repo, policy, candidate):
+    if "compat" not in policy:
+        with prepared(repo, policy, candidate) as (plan, identity, source):
+            yield SealedPlan(plan, identity, source)
+        return
+    sha, base = candidate["head_sha"], candidate["base_sha"]
+    args = SimpleNamespace(repo=repo, head=sha, base=base, checkout=None, event="pull_request",
+                           base_ref=candidate["target_branch"], **policy["compat"])
+    checkout, compiled, identity, profile, plan = compat_cli.prepare(args)
+    identity["backend_sha256"] = policy["execution"]["backend_sha256"]
+    verify_identity(policy, plan, identity)
+    require(policy["resume"]["inputs"].keys() <= set(compiled["reuse"]), "POLICY_COMPAT_REUSE_NOT_APPROVED")
+    for path, checksum in policy["protected_paths"].items():
+        entry = subprocess.check_output(git(repo, "ls-tree", "-z", checkout, "--", path),
+                                        env=git_env(), timeout=12)
+        mode, _, _ = entry.partition(b" ")
+        require(mode in {b"100644", b"100755"}, "POLICY_PROTECTED_PATH_MISMATCH")
+        require(digest(compat_cli.git_read(repo, checkout, path, limit=8 << 20, allow_empty=True)) == checksum,
+                "POLICY_PROTECTED_PATH_MISMATCH")
+    with git_bundle(repo, checkout) as source:
+        yield SealedPlan(plan, identity, source, compiled, profile)
+
+
 def run_sealed(args, policy, context, backend_factory, clock):
     require(args.trusted_code, "TRUSTED_CODE_CONFIRMATION_REQUIRED")
     parent_sha = getattr(args, "parent", None)
     require(parent_sha is None or matches(HEX256, parent_sha), "INVALID_PARENT_RECEIPT_SHA256")
-    with prepared(args.repo, policy, context["candidate"]) as (plan, identity, source):
+    with prepared_sealed(args.repo, policy, context["candidate"]) as prepared_run:
+        plan, identity, source = prepared_run.plan, prepared_run.identity, prepared_run.source
         backend = backend_factory()
         with backend.lease() as finish:
             if backend.fingerprint != identity["backend_sha256"]:
                 finish.append(True)
                 raise Refused("POLICY_BACKEND_MISMATCH")
-            contract = evidence.contract_for(context, identity, backend.generation(), plan, policy)
+            contract = evidence.contract_for(context, identity, backend.generation(), plan, policy, prepared_run.compiled)
             try:
                 with transaction(args.state, initialize=True) as db:
                     evidence.initialize(db)
@@ -122,6 +161,7 @@ def run_sealed(args, policy, context, backend_factory, clock):
                     require(trusted_context(args, now)[1] == context, "RUN_INTENT_CONTEXT_CHANGED")
                     parent = evidence.read_chain(db, parent_sha, contract, now, extra_depth=1)
                     previous = evidence.reusable(db, parent, contract, now)
+                    replay = evidence.case_replay(db, previous) if prepared_run.compiled is not None else None
                     request, attempt = insert_intent(db, context, now, policy["max_age_seconds"])
                     auth = evidence.authorization(contract, read_intent(db, request, context, now), parent_sha)
                     db.execute("INSERT INTO evidence_v2 (request_id, authorization) VALUES (?, ?)",
@@ -136,19 +176,27 @@ def run_sealed(args, policy, context, backend_factory, clock):
             def observed(job):
                 timestamps[job] = clock()
 
+            driver = None
+            if prepared_run.compiled is not None:
+                runtime = Runtime(backend, "/var/tmp/lx" + attempt[:12], prepared_run.profile)
+                runtime.stage(source)
+                driver = Cases(prepared_run.compiled, directory, backend=runtime, replay=replay,
+                               reuse=policy["resume"]["inputs"])
             _, complete, infra = schedule(plan, directory, identity, attempt, backend, source,
-                                          args.parallel, previous, observe=observed)
+                                          args.parallel, previous, observe=observed, case_driver=driver)
             require(complete and not infra, "INCOMPLETE_OR_INTERRUPTED_RUN")
-            raw, rows, logs = verify(directory, plan, identity)
+            raw, rows, logs = verify(directory, plan, identity, case_driver=driver)
             require(raw["attempt"] == attempt, "RUN_INTENT_ATTEMPT_MISMATCH")
+            if driver is not None:
+                runtime.dispose()
             backend.confirm_generation()
             finish.append(True)
     with transaction(args.state) as db:
         now = clock()
         require(trusted_context(args, now)[1] == context, "RUN_INTENT_CONTEXT_CHANGED")
         read_intent(db, request, context, now)
-        verified = evidence.seal(db, request, auth, rows, logs, timestamps, parent, now)
-    passed = all(row["status"] == "pass" for row in verified.rows.values())
+        verified = evidence.seal(db, request, auth, rows, logs, timestamps, parent, now, driver=driver)
+    passed = not evidence.unsuccessful(verified, contract)
     return {"schema": 2, "request_id": request, "receipt_sha256": verified.sha,
             "execution": "pass" if passed else "fail", "provenance": verified.provenance()}, 0 if passed else 1
 
@@ -156,7 +204,8 @@ def run_sealed(args, policy, context, backend_factory, clock):
 def evaluate_sealed(args, policy, context, clock):
     request = args.request
     require(matches(ATTEMPT, request), "INVALID_REQUEST_ID")
-    with prepared(args.repo, policy, context["candidate"]) as (plan, identity, _):
+    with prepared_sealed(args.repo, policy, context["candidate"]) as prepared_run:
+        plan, identity = prepared_run.plan, prepared_run.identity
         with transaction(args.state) as db:
             now = clock()
             require(trusted_context(args, now)[1] == context, "RUN_INTENT_CONTEXT_CHANGED")
@@ -167,7 +216,7 @@ def evaluate_sealed(args, policy, context, clock):
                 intent = read_intent(db, request, context, now)
             require(intent["receipt_sha"] is not None, "RUN_INTENT_UNSEALED")
             stored = evidence.request_contract(db, request)
-            contract = evidence.contract_for(context, identity, stored["generation"], plan, policy)
+            contract = evidence.contract_for(context, identity, stored["generation"], plan, policy, prepared_run.compiled)
             require(stored == contract, "EVIDENCE_IDENTITY_MISMATCH")
             result = evidence.verified_decision_evidence(db, intent["receipt_sha"], contract, now)
             require(result.receipt["authorization"]["request"] == request, "EVIDENCE_REQUEST_MISMATCH")
@@ -175,7 +224,7 @@ def evaluate_sealed(args, policy, context, clock):
                 return {"schema": 2, "receipt_sha256": result.sha, "receipt": result.receipt,
                         "origins": {job: {"result_sha256": sha, "completed_at": completed}
                                     for job, (sha, completed) in result.origins.items()}}, 0
-            failed = sorted(name for name, row in result.rows.items() if row["status"] != "pass")
+            failed = evidence.unsuccessful(result, contract)
             now = clock()
             require(trusted_context(args, now)[1] == context, "RUN_INTENT_CONTEXT_CHANGED")
             read_intent(db, request, context, now)

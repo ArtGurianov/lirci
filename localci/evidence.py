@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from graphlib import TopologicalSorter
 
+from . import attachments, cases
 from .model import HEX256, canonical, digest
 from .policy import fields, matches, require
 from .receipt import LOG_LIMIT, RECEIPT_LIMIT, load_unique
@@ -18,12 +19,19 @@ def initialize(db):
     )""")
 
 
-def contract_for(context, identity, generation, plan, policy):
+def contract_for(context, identity, generation, plan, policy, compiled=None):
     graph = {job.id: list(job.needs) for job in plan.jobs}
     rules = policy["resume"]
-    return {"context": context, "identity": identity, "generation": generation,
-            "jobs": [{"id": job, "needs": graph[job]} for job in TopologicalSorter(graph).static_order()],
-            "rules": rules}
+    contract = {"context": context, "identity": identity, "generation": generation,
+                "jobs": [{"id": job, "needs": graph[job]} for job in TopologicalSorter(graph).static_order()],
+                "rules": rules}
+    if compiled is not None:
+        fields = ("id", "needs", "needs_groups", "matrix", "when")
+        contract["compat"] = {"source": compiled["source"], "required_jobs": policy["required_jobs"],
+                              "cases": {node["id"]: {key: list(node[key]) if key == "when" and node[key] is not None else node[key]
+                                                       for key in fields}
+                                        for node in compiled["jobs"]}}
+    return contract
 
 
 def authorization(contract, intent, parent):
@@ -85,18 +93,20 @@ def reusable(db, parent, contract, now):
             {job: read_log(db, row["log"]["sha256"], LOG_LIMIT) for job, row in eligible.items()})
 
 
-def build_receipt(auth, rows, timestamps, parent, sealed_at):
+def build_receipt(auth, rows, timestamps, parent, sealed_at, case_results=None):
     results = {}
     for job, row in rows.items():
         if row["reused_from"] is not None:
             require(parent is not None and row["reused_from"] == parent.attempt, "EVIDENCE_REUSE_SOURCE")
             origin = reference(parent, job)
-        elif row["status"] == "blocked":
-            origin = {"kind": "blocked"}
+        elif row["status"] in {"blocked", "skipped"}:
+            origin = {"kind": row["status"]}
         else:
             origin = {"kind": "executed", "completed_at": timestamps[job]}
         results[job] = {"status": row["status"], "code": row["code"], "log": row["log"], "origin": origin,
                         "dependencies": {}}
+        if case_results is not None:
+            results[job]["case"] = case_results[job]
     origins = {}
     for node in auth["contract"]["jobs"]:
         job, deps = node["id"], node["needs"]
@@ -107,41 +117,54 @@ def build_receipt(auth, rows, timestamps, parent, sealed_at):
     return {"schema": 2, "authorization": auth, "sealed_at": sealed_at, "jobs": results}
 
 
+def verify_blob(db, blob, limit, budget, seen):
+    fields(blob, "sha256 size", "EVIDENCE_BLOB_METADATA")
+    sha, size = blob["sha256"], blob["size"]
+    require(matches(HEX256, sha) and type(size) is int and 0 <= size <= limit, "EVIDENCE_BLOB_METADATA")
+    if sha not in seen:
+        require(size <= budget, "EVIDENCE_BYTE_LIMIT")
+        seen[sha] = len(read_log(db, sha, size))
+        budget -= size
+    require(seen[sha] == size, "EVIDENCE_BLOB_METADATA")
+    return budget
+
+
 def verify_jobs(db, receipt, parent, budget, seen_logs):
     auth = receipt["authorization"]
     contract = auth["contract"]
+    compat = contract.get("compat")
     rows = receipt["jobs"]
-    origins = {}
+    origins, details = {}, {}
     require(type(rows) is dict and rows.keys() == {node["id"] for node in contract["jobs"]},
             "EVIDENCE_JOB_SET")
     for node in contract["jobs"]:
         job, deps = node["id"], node["needs"]
         row = rows[job]
-        fields(row, "status code log origin dependencies", "EVIDENCE_JOB_SHAPE")
-        blocked = any(rows[dep]["status"] != "pass" for dep in deps)
+        fields(row, "status code log origin dependencies" + (" case" if compat else ""), "EVIDENCE_JOB_SHAPE")
         require(row["dependencies"] == {dep: origins[dep][0] for dep in deps}, "EVIDENCE_DEPENDENCIES")
         status, code, log, origin = (row[key] for key in ("status", "code", "log", "origin"))
+        require(type(status) is str, "EVIDENCE_JOB_STATUS")
         result_sha = digest(canonical([auth["attempt"], job, row]))
-        if blocked:
-            require(status == "blocked" and code is None and log is None and origin == {"kind": "blocked"},
+        if compat:
+            idle = cases.disposition(compat["cases"][job], compat["source"], details, rows)
+            details[job] = cases.job_details(row["case"], job, status)
+            for blob in details[job]["artifacts"].values():
+                budget = verify_blob(db, blob, attachments.FILE_LIMIT, budget, seen_logs)
+        else:
+            idle = "blocked" if any(rows[dep]["status"] != "pass" for dep in deps) else None
+        if idle:
+            require(status == idle and code is None and log is None and origin == {"kind": idle},
                     "EVIDENCE_BLOCKED_JOB")
             origins[job] = (result_sha, None)
             continue
         require(status in ("pass", "fail") and type(code) is int and 0 <= code <= 255
                 and (code == 0) == (status == "pass"), "EVIDENCE_JOB_STATUS")
-        fields(log, "sha256 size", "EVIDENCE_LOG_METADATA")
-        sha, size = log["sha256"], log["size"]
-        require(matches(HEX256, sha) and type(size) is int and 0 <= size <= LOG_LIMIT, "EVIDENCE_LOG_METADATA")
-        if sha not in seen_logs:
-            require(size <= budget, "EVIDENCE_BYTE_LIMIT")
-            seen_logs[sha] = len(read_log(db, sha, size))
-            budget -= size
-        require(seen_logs[sha] == size, "EVIDENCE_LOG_METADATA")
+        budget = verify_blob(db, log, LOG_LIMIT, budget, seen_logs)
         if type(origin) is dict and origin.get("kind") == "reused":
             require(parent is not None and status == "pass" and job in contract["rules"]["inputs"]
                     and parent.rows[job]["status"] == "pass" and origin == reference(parent, job)
-                    and parent.rows[job]["log"] == log and parent.rows[job]["dependencies"] == row["dependencies"],
-                    "EVIDENCE_REUSE_PROVENANCE")
+                    and parent.rows[job]["log"] == log and parent.rows[job]["dependencies"] == row["dependencies"]
+                    and parent.rows[job].get("case") == row.get("case"), "EVIDENCE_REUSE_PROVENANCE")
             origins[job] = parent.origins[job]
             require(fresh_enough(origins[job][1], auth["issued_at"], contract["rules"]["max_job_age_seconds"]),
                     "EVIDENCE_JOB_EXPIRED")
@@ -150,7 +173,8 @@ def verify_jobs(db, receipt, parent, budget, seen_logs):
             completed = origin["completed_at"]
             require(origin["kind"] == "executed" and type(completed) is int
                     and auth["issued_at"] <= completed <= receipt["sealed_at"]
-                    and all(origins[dep][1] <= completed for dep in deps), "EVIDENCE_EXECUTION_TIME")
+                    and all(origins[dep][1] is None or origins[dep][1] <= completed for dep in deps),
+                    "EVIDENCE_EXECUTION_TIME")
             origins[job] = (result_sha, completed)
     return origins, budget
 
@@ -196,13 +220,52 @@ def read_chain(db, sha, contract, now, *, extra_depth=0):
     return parent
 
 
-def seal(db, request, auth, rows, logs, timestamps, parent, now):
-    receipt = build_receipt(auth, rows, timestamps, parent, now)
+@dataclass
+class CaseReplay:
+    results: dict
+    blobs: dict
+
+    def read_blob(self, info):
+        return self.blobs[info["sha256"]]
+
+
+def case_replay(db, previous):
+    if previous is None:
+        return None
+    results = {job: row["case"] for job, row in previous[1].items()}
+    blobs = {}
+    for details in results.values():
+        for blob in details["artifacts"].values():
+            if blob["sha256"] not in blobs:
+                blobs[blob["sha256"]] = read_log(db, blob["sha256"], blob["size"])
+    return CaseReplay(results, blobs)
+
+
+def unsuccessful(result, contract):
+    required = contract.get("compat", {}).get("required_jobs", result.rows.keys())
+    return sorted(job for job, row in result.rows.items()
+                  if row["status"] != "pass" and (row["status"] != "skipped" or job in required))
+
+
+def seal(db, request, auth, rows, logs, timestamps, parent, now, driver=None):
+    details = driver.results if driver is not None else None
+    receipt = build_receipt(auth, rows, timestamps, parent, now, details)
     raw = canonical(receipt)
     require(len(raw) <= RECEIPT_LIMIT, "EVIDENCE_BYTE_LIMIT")
     sha = digest(raw)
     for content in logs.values():
         db.execute("INSERT OR IGNORE INTO evidence_logs_v2 (sha, data) VALUES (?, ?)", (digest(content), content))
+    if details is not None:
+        remaining, stored = auth["contract"]["rules"]["max_bytes"] - len(raw), set()
+        for result in details.values():
+            for blob in result["artifacts"].values():
+                blob_sha = blob["sha256"]
+                if blob_sha not in stored:
+                    remaining -= blob["size"]
+                    require(remaining >= 0, "EVIDENCE_BYTE_LIMIT")
+                    db.execute("INSERT OR IGNORE INTO evidence_logs_v2 (sha, data) VALUES (?, ?)",
+                               (blob_sha, driver.read_blob(blob)))
+                    stored.add(blob_sha)
     db.execute("UPDATE evidence_v2 SET receipt = ?, sha = ?, sealed_at = ? WHERE request_id = ?",
                (raw, sha, now, request))
     db.execute("UPDATE intents_v1 SET receipt_sha = ? WHERE request_id = ?", (sha, request))

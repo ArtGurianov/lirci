@@ -15,15 +15,27 @@ from .model import KEY, Refused, canonical
 CONTROL_LIMIT = 256 * 1024
 OUTPUT_LIMIT = 32 * 1024
 SAFE_EXPANSION = re.compile(r"[A-Za-z0-9_./:-]*")
+PYTHON_BIN = Path("/opt/py/bin")
+CHECK_PYTHON = """
+import sys
+expected = sys.argv[1]
+actual = '.'.join(map(str, sys.version_info[:2]))
+if not (actual == expected or actual.split('.')[0] == expected):
+    sys.exit(f'WORKER_PYTHON_VERSION_MISMATCH: expected {expected}, found {actual}')
+"""
 
 
-def fields_file(path):
+def command_lines(path):
     with path.open("rb") as stream:
         raw = stream.read(OUTPUT_LIMIT + 1)
     if len(raw) > OUTPUT_LIMIT:
         raise Refused("WORKER_STEP_FILE_LIMIT")
+    return raw.decode().splitlines()
+
+
+def fields_file(path):
     result = {}
-    lines = iter(raw.decode().splitlines())
+    lines = iter(command_lines(path))
     for line in lines:
         if not line:
             continue
@@ -91,7 +103,11 @@ def run_action(action, options, case, env, step_env, cwd, out, temporary, artifa
         path = "/opt/node" + options.get("node-version", "22") + "/bin"
         tool_path(env, step_env, path, {"/opt/node20/bin", "/opt/node22/bin", path})
     elif name == "actions/setup-python":
-        tool_path(env, step_env, "/opt/py/bin", {"/opt/py/bin"})
+        interpreter = PYTHON_BIN / "python"
+        if not interpreter.is_file():
+            raise Refused("WORKER_TOOL_MISSING: " + str(interpreter))
+        invoke([str(interpreter), "-I", "-c", CHECK_PYTHON, options.get("python-version", "3.12")])
+        tool_path(env, step_env, str(PYTHON_BIN), {str(PYTHON_BIN)})
     elif name == "pnpm/action-setup":
         pinned = (f'pnpm@{options["version"]}' if options.get("version") else
                   json.loads((cwd / "package.json").read_text())["packageManager"])
@@ -159,8 +175,9 @@ def run(case, cwd, out, temporary, *, environment):
         step_env[key] = values["env." + key] = value
     deadline = time.monotonic() + node["timeout"] * 60
     failed, artifacts, statuses = False, {}, []
+    prepended = []
     with (out / "worker.log").open("xb") as log:
-        for index, step in enumerate(node["steps"], 1):
+        for step in node["steps"]:
             name = step.get("name", step.get("uses", step.get("run", "").splitlines()[0][:80] if step.get("run") else "run"))
             name = expanded(name, values)
             previous = fields_file(files["env"])
@@ -174,9 +191,10 @@ def run(case, cwd, out, temporary, *, environment):
             lookup = dict(values)
             overrides = {key: expanded(val, values) for key, val in step.get("env", {}).items()}
             local = {**env, **step_env, **previous, **overrides, "GITHUB_OUTPUT": str(files["output"])}
-            path = files["path"].read_text().splitlines()
-            local["PATH"] = ":".join([*(entry for entry in path if entry), local["PATH"]])
+            local["PATH"] = ":".join([*prepended, local["PATH"]])
+            files["path"].write_text("")
             files["output"].write_text("")
+            errors = []
             duration = min(1800, deadline - time.monotonic(), step.get("timeout-minutes", 360) * 60)
             try:
                 if "uses" in step:
@@ -191,18 +209,31 @@ def run(case, cwd, out, temporary, *, environment):
                     script = expanded(step["run"], lookup, shell=True)
                     process(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script], duration,
                             cwd=directory, env=local, log=log)
-                if "id" in step:
-                    for key, value in fields_file(files["output"]).items():
-                        values[f'steps.{step["id"]}.outputs.{key}'] = value
             except (OSError, ValueError, subprocess.SubprocessError) as error:
+                errors.append(str(error))
+            try:
+                path = command_lines(files["path"])
+                if any("\0" in entry for entry in path):
+                    raise Refused("WORKER_STEP_FILE_INVALID")
+                prepended = list(dict.fromkeys(entry for entry in [*reversed(path), *prepended] if entry))
+            except (OSError, ValueError) as error:
+                errors.append(str(error))
+            try:
+                step_outputs = fields_file(files["output"])
+                if "id" in step:
+                    for key, value in step_outputs.items():
+                        values[f'steps.{step["id"]}.outputs.{key}'] = value
+            except (OSError, ValueError) as error:
+                errors.append(str(error))
+            if errors:
                 failed = True
                 statuses.append({"step": name, "status": "fail"})
-                log.write(f"##[step-end] fail {name}: {error}\n".encode())
+                log.write(f"##[step-end] fail {name}: {' / '.join(errors)}\n".encode())
             else:
                 statuses.append({"step": name, "status": "pass"})
                 log.write(f"##[step-end] ok {name}\n".encode())
             log.flush()
-    outputs = {} if failed else {key: expanded(val, values) for key, val in node["outputs"].items()}
+    outputs = {key: expanded(val, values) for key, val in node["outputs"].items()}
     row = {"job": node["id"], "status": "fail" if failed else "pass", "steps": statuses,
            "outputs": outputs, "artifacts": artifacts}
     raw = canonical(row)

@@ -10,6 +10,8 @@ from .model import HEX256, SHA1, Refused, exact_plan_id
 from .receipt import JOB, load_unique, private_dir, read_at
 from .source import git, git_env, workflow_path
 
+COMPAT_ADAPTER_PATH = re.compile(r"scripts/ci-local/[a-zA-Z0-9._-]{1,100}\.json")
+
 
 def require(condition, reason):
     if not condition:
@@ -46,7 +48,13 @@ def load_policy(path):
     reason = "POLICY_SCHEMA"
     require(type(policy) is dict and type(policy.get("schema")) is int and policy["schema"] in {1, 2}, reason)
     expected = "schema repository workflow execution required_jobs protected_paths max_age_seconds"
-    fields(policy, expected + (" resume" if policy["schema"] == 2 else ""), reason)
+    fields(policy, expected + (" resume" if policy["schema"] == 2 else "")
+           + (" compat" if policy["schema"] == 2 and "compat" in policy else ""), reason)
+    if "compat" in policy:
+        compat = policy["compat"]
+        fields(compat, "launcher adapter", "POLICY_COMPAT_SCHEMA")
+        require(matches(SHA1, compat["launcher"]) and matches(COMPAT_ADAPTER_PATH, compat["adapter"]),
+                "POLICY_COMPAT_SCHEMA")
     repo, workflow, runtime = (policy[key] for key in ("repository", "workflow", "execution"))
     fields(repo, "provider id target_branch", reason)
     fields(workflow, "path sha256 plan_sha256", reason)
@@ -104,15 +112,21 @@ def require_external_inputs(repo, *paths):
     require(all(not path.resolve().is_relative_to(root) for path in paths), "TRUSTED_INPUT_INSIDE_CANDIDATE")
 
 
-def verify_plan(policy, plan, identity, source):
+def verify_identity(policy, plan, identity):
     workflow = policy["workflow"]
     require(identity["workflow_sha256"] == workflow["sha256"], "POLICY_WORKFLOW_MISMATCH")
-    require(exact_plan_id(plan) == workflow["plan_sha256"], "POLICY_PLAN_MISMATCH")
+    plan_sha = identity["plan_sha256"] if "compat" in policy else exact_plan_id(plan)
+    require(plan_sha == workflow["plan_sha256"], "POLICY_PLAN_MISMATCH")
+    require(identity["workflow"] == workflow["path"], "POLICY_WORKFLOW_MISMATCH")
     require(identity["runner_sha256"] == policy["execution"]["runner_sha256"], "POLICY_RUNNER_MISMATCH")
     require(set(policy["required_jobs"]) <= {job.id for job in plan.jobs}, "POLICY_REQUIRED_JOB_MISSING")
     if policy["schema"] == 2:
         require(policy["resume"]["inputs"].keys() <= {job.id for job in plan.jobs},
                 "POLICY_RESUME_UNKNOWN_JOB")
+
+
+def verify_plan(policy, plan, identity, source):
+    verify_identity(policy, plan, identity)
     # Inspect the bytes delivered to the guest, including Git archive attributes.
     with tarfile.open(source, mode="r:") as archive:
         for path, checksum in policy["protected_paths"].items():

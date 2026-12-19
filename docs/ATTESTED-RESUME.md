@@ -38,3 +38,7 @@ Pass `--repo`, `--policy`, `--candidate` and `--state` to each `attest` command.
 The operator-owned SQLite ledger atomically stores canonical receipt bytes, content-addressed logs and the seal binding request, attempt, receipt digest and seal time. SHA-256 covers exact ASCII-escaped UTF-8 JSON with sorted object keys, no insignificant whitespace and finite numbers. Content addresses help identify and validate evidence within the operator trust boundary. Keep the state directory and its logs private. Do not copy it into a project checkout or pass it into the guest.
 
 The controller binds reusable evidence to a recovery generation based on the dedicated instance's host disk identity, live boot ID and verified runtime. It closes the generation durably before workload execution, and confirms the same runtime before sealing. If execution or recovery is uncertain, [recreate and requalify the dedicated VM](TRUST.md#interrupted-vm-recovery). A fresh boot after a clean stop also starts a new attested reuse generation. A fresh authorized run establishes evidence for the new generation. Trusted rootful workloads control their guest. Policy and provenance do not establish deterministic external inputs or permit untrusted PR execution.
+
+## Reviewed project workflows
+
+A schema 2 policy can select a reviewed launcher and workflow adapter. The controller binds the compiled workflow plan to the authorization and seals job outputs and artifacts. See [policy setup for reviewed workflows](COMPAT-WORKFLOWS.md#attest-a-reviewed-workflow).

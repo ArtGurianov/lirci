@@ -90,7 +90,7 @@ def current_decision(db, request, config, now):
         require(contract["context"] == context and contract["identity"] == decision["execution_identity"],
                 "PUBLISHER_DECISION_MISMATCH")
         verified = evidence.verified_decision_evidence(db, row["receipt_sha"], contract, now)
-        failed = sorted(name for name, result in verified.rows.items() if result["status"] != "pass")
+        failed = evidence.unsuccessful(verified, contract)
         require(verified.attempt == row["attempt"] and verified.provenance() == decision["provenance"]
                 and failed == decision["failed_jobs"], "PUBLISHER_DECISION_MISMATCH")
     return decision
