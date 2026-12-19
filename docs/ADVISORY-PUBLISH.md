@@ -1,8 +1,8 @@
-# Publish an advisory GitHub check
+# Publish advisory results
 
-LIRCI publishes `LIRCI advisory (optional)` on the checked commit of a same-repository GitHub pull request. Publication uses an offline policy decision from a fresh run or [attested resume](ATTESTED-RESUME.md). GitHub App Checks work on GitHub Free. v0.2 publishes advisory checks only. [GitHub Checks API](https://docs.github.com/en/rest/checks/runs#create-a-check-run) · [Integration capabilities](adr/002-provider-capabilities.md)
+LIRCI publishes `LIRCI advisory (optional)` on the checked commit of a same-repository GitHub pull request. Publication uses an offline policy decision from a fresh run or [attested resume](ATTESTED-RESUME.md). GitHub App Checks work on GitHub Free. Publication is advisory. Required merge-gate enforcement remains experimental. [GitHub Checks API](https://docs.github.com/en/rest/checks/runs#create-a-check-run) · [Integration capabilities](adr/002-provider-capabilities.md)
 
-## Set up the publisher
+## Set up the GitHub publisher
 
 1. Register a GitHub App with **Checks write**, **Pull requests read**, and **Contents read**. GitHub includes **Metadata read**. Install it only on the chosen repository. No webhooks or branch administration permissions are required. [Register a GitHub App](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/registering-a-github-app)
 2. Store its private key outside the checkout and Lima VM in a mode-0700 directory. Keep the key and publisher configuration at mode 0600. The installed command mints a short-lived installation token scoped to the selected repository.

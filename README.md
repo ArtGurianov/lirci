@@ -1,12 +1,14 @@
 # LIRCI
 
-Resumable local CI with policy-verified results and GitHub Checks integration.
+Resumable local CI with verifiable job provenance and Advisory integrations for GitHub, GitLab.com, and Bitbucket Cloud.
 
 Run a restricted GitHub Actions workflow against an exact local Git commit on Apple Silicon. Jobs execute in a dedicated, plain ARM64 Ubuntu VM managed by Lima. Private receipts let you resume successful jobs on the same commit and compatible runtime.
 
 The runner is for trusted commits and diagnostic use. Workflows can control the guest Docker daemon, so review the full commit and its dependencies before using --trusted-code. The workflow parser refuses unsupported syntax.
 
-Run and resume locally without a GitHub account. With a GitHub App, you can publish an [advisory check](docs/ADVISORY-PUBLISH.md) from a policy-verified run or attested resume. Neither workflow requires a paid GitHub subscription. See the [trust model](docs/TRUST.md) for what the receipts establish.
+Run and resume locally without a hosting account. [Attested resume](docs/ATTESTED-RESUME.md) lets a trusted operator reuse sealed job evidence under an explicit policy. LIRCI verifies the selected receipt chain before issuing a decision.
+
+[Advisory publication](docs/ADVISORY-PUBLISH.md) supports GitHub Checks, GitLab.com external commit statuses, and Bitbucket Cloud build statuses. The publisher checks the current head and base before delivery. GitLab.com and Bitbucket Cloud support private same-repository requests. Required merge-gate enforcement remains experimental. See the [trust model](docs/TRUST.md) for what the receipts establish.
 
 ## Install with Homebrew
 
@@ -70,7 +72,7 @@ python -m pip install .
 - [Attested resume and sealed job provenance](docs/ATTESTED-RESUME.md)
 - [VM trust model and interrupted-run recovery](docs/TRUST.md)
 - [Offline fresh-run policy](docs/OFFLINE-ATTESTATION.md)
-- [Advisory GitHub Checks](docs/ADVISORY-PUBLISH.md)
+- [Advisory publisher setup](docs/ADVISORY-PUBLISH.md)
 - [Synthetic demo inputs](demo/README.md)
 - [Benchmark protocol](docs/BENCHMARK.md)
 
