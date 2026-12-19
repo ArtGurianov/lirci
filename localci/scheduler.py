@@ -5,7 +5,7 @@ from .model import Refused
 from .receipt import checkpoint, store_log
 
 
-def schedule(plan, directory, identity, attempt, backend, source, parallel, previous=None):
+def schedule(plan, directory, identity, attempt, backend, source, parallel, previous=None, *, observe=None):
     rows, jobs, pending = {}, {j.id: j for j in plan.jobs}, {j.id for j in plan.jobs}
     if parallel not in {1, 2, 4}:
         raise Refused("PARALLEL_LIMIT")
@@ -45,6 +45,8 @@ def schedule(plan, directory, identity, attempt, backend, source, parallel, prev
                 for future in sorted(completed, key=lambda future: running[future]):
                     jid = running.pop(future)
                     status, code, log, ms = future.result()
+                    if observe is not None:
+                        observe(jid)
                     infra_seen |= status == "infra"
                     save(jid, status, code, ms, log)
             elif not running and pending and not made_progress:

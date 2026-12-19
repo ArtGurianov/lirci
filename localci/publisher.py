@@ -10,6 +10,7 @@ import sqlite3
 import stat
 from time import time
 
+from . import evidence
 from .github import GitHub, app_token, matches_visibility
 from .intent import transaction
 from .model import HEX256, SHA1, Refused
@@ -71,9 +72,8 @@ def current_decision(db, request, config, now):
     decision = json.loads(row["decision"])
     context = json.loads(row["context"])
     candidate = decision["candidate"]
-    require(decision["schema"] == 1 and decision["request_id"] == request
+    require(decision["schema"] in (1, 2) and decision["request_id"] == request
             and decision["receipt_sha256"] == row["receipt_sha"]
-            and decision["provenance"] == {"mode": "fresh", "attempt": row["attempt"]}
             and candidate == context["candidate"] and candidate["repository_id"] == config["repository_id"]
             and candidate["target_branch"] == config["target_branch"]
             and decision["policy_sha256"] == context["policy_sha256"] == config["policy_sha256"]
@@ -81,6 +81,17 @@ def current_decision(db, request, config, now):
             and bool(decision["failed_jobs"]) == (decision["decision"] == "refused")
             and all(matches(SHA1, candidate[key]) for key in ("head_sha", "base_sha")),
             "PUBLISHER_DECISION_MISMATCH")
+    if decision["schema"] == 1:
+        require(decision["provenance"] == {"mode": "fresh", "attempt": row["attempt"]},
+                "PUBLISHER_DECISION_MISMATCH")
+    else:
+        contract = evidence.request_contract(db, request)
+        require(contract["context"] == context and contract["identity"] == decision["execution_identity"],
+                "PUBLISHER_DECISION_MISMATCH")
+        verified = evidence.verified_decision_evidence(db, row["receipt_sha"], contract, now)
+        failed = sorted(name for name, result in verified.rows.items() if result["status"] != "pass")
+        require(verified.attempt == row["attempt"] and verified.provenance() == decision["provenance"]
+                and failed == decision["failed_jobs"], "PUBLISHER_DECISION_MISMATCH")
     return decision
 
 
@@ -159,9 +170,10 @@ def _deliver(state, config, request, github, clock):
             if check["status"] != "completed":
                 require(check["status"] == "in_progress" and check["conclusion"] is None, "GITHUB_CHECK_STATE")
                 # A retry PATCHes the existing check only if GET shows it still in progress.
+                summary = "Attested resume" if decision["provenance"]["mode"] == "resume" else "Fresh run"
                 check = github.update(check_id, {"status": "completed", "conclusion": conclusion,
                                       "output": {"title": CHECK_NAME, "summary":
-                                                 "Fresh run: " + decision["decision"] + " under the configured policy."}})
+                                                 summary + ": " + decision["decision"] + " under the configured policy."}})
             require(matching(check, config, request, head) and check["id"] == check_id
                     and check["status"] == "completed" and check["conclusion"] == conclusion,
                     "GITHUB_CHECK_COMPLETION_UNCONFIRMED")

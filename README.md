@@ -6,7 +6,7 @@ Run a restricted GitHub Actions workflow against an exact local Git commit on Ap
 
 The runner is for trusted commits and diagnostic use. Workflows can control the guest Docker daemon, so review the full commit and its dependencies before using --trusted-code. The workflow parser refuses unsupported syntax.
 
-Run and resume locally without a GitHub account. With a GitHub App, you can publish an [advisory check](docs/ADVISORY-PUBLISH.md) from a fresh policy-verified run. Neither workflow requires a paid GitHub subscription. See the [trust model](docs/TRUST.md) for what the receipts establish.
+Run and resume locally without a GitHub account. With a GitHub App, you can publish an [advisory check](docs/ADVISORY-PUBLISH.md) from a policy-verified run or attested resume. Neither workflow requires a paid GitHub subscription. See the [trust model](docs/TRUST.md) for what the receipts establish.
 
 ## Install with Homebrew
 
@@ -67,6 +67,7 @@ python -m pip install .
 ## Reference
 
 - [Supported workflow syntax](docs/GRAMMAR.md)
+- [Attested resume and sealed job provenance](docs/ATTESTED-RESUME.md)
 - [VM trust model and interrupted-run recovery](docs/TRUST.md)
 - [Offline fresh-run policy](docs/OFFLINE-ATTESTATION.md)
 - [Advisory GitHub Checks](docs/ADVISORY-PUBLISH.md)

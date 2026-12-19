@@ -1,5 +1,7 @@
 # Offline fresh-run policy
 
+This page describes schema 1. See [attested resume](ATTESTED-RESUME.md) for schema 2.
+
 Use `lirci attest run` and `lirci attest verify` for one trusted operator, one repository and one target branch per policy. The verifier emits a local eligibility decision without provider credentials. See the [trust model](adr/001-offline-attestation.md) and [advisory publication guide](ADVISORY-PUBLISH.md).
 
 ## Prepare trusted inputs

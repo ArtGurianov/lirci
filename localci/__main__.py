@@ -23,7 +23,7 @@ def arguments(argv, prog):
     group = cli.add_subparsers(dest="action", required=True)
     doctor = group.add_parser("doctor", help="probe the dedicated Lima VM; does not execute workflow jobs")
     doctor.add_argument("--json", action="store_true")
-    attestation.add_arguments(group.add_parser("attest", help="evaluate an offline fresh-run policy"))
+    attestation.add_arguments(group.add_parser("attest", help="evaluate an offline execution policy"))
     publisher.add_arguments(group.add_parser("publish-check", help="publish an advisory GitHub check"))
     for action in ("plan", "run", "resume", "inspect"):
         sub = group.add_parser(action)

@@ -28,6 +28,8 @@ def transaction(root, *, initialize=False):
         connection = sqlite3.connect(root / "intents.sqlite3", isolation_level=None)
         connection.row_factory = sqlite3.Row
         try:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("PRAGMA fullfsync=ON")
             connection.execute("BEGIN IMMEDIATE")
             if initialize:
                 connection.execute("""CREATE TABLE IF NOT EXISTS intents_v1 (
@@ -38,20 +40,26 @@ def transaction(root, *, initialize=False):
                 connection.execute("CREATE INDEX IF NOT EXISTS intent_targets ON intents_v1(target, seq)")
             yield connection
             connection.commit()
+            if initialize:
+                os.fsync(directory)
         finally:
             connection.close()
 
 
-def issue(root, context, now, max_age):
+def insert_intent(db, context, now, max_age):
     candidate = context["candidate"]
     # One stream per pull request. Changing base, branch, head or policy supersedes old evidence.
     target = f'{candidate["repository_id"]}/{candidate["pull_request"]}'
     request_id, attempt = uuid4().hex, uuid4().hex
-    with transaction(root, initialize=True) as db:
-        db.execute("""INSERT INTO intents_v1
-            (request_id, target, context, issued_at, expires_at, attempt) VALUES (?, ?, ?, ?, ?, ?)""",
-                   (request_id, target, canonical(context), now, now + max_age, attempt))
+    db.execute("""INSERT INTO intents_v1
+        (request_id, target, context, issued_at, expires_at, attempt) VALUES (?, ?, ?, ?, ?, ?)""",
+               (request_id, target, canonical(context), now, now + max_age, attempt))
     return request_id, attempt
+
+
+def issue(root, context, now, max_age):
+    with transaction(root, initialize=True) as db:
+        return insert_intent(db, context, now, max_age)
 
 
 def read_intent(db, request_id, context, now):

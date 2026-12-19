@@ -37,8 +37,9 @@ def path_is_relative(value):
 def load_policy(path):
     policy = read_document(path)
     reason = "POLICY_SCHEMA"
-    fields(policy, "schema repository workflow execution required_jobs protected_paths max_age_seconds", reason)
-    require(type(policy["schema"]) is int and policy["schema"] == 1, reason)
+    require(type(policy) is dict and type(policy.get("schema")) is int and policy["schema"] in {1, 2}, reason)
+    expected = "schema repository workflow execution required_jobs protected_paths max_age_seconds"
+    fields(policy, expected + (" resume" if policy["schema"] == 2 else ""), reason)
     repo, workflow, runtime = (policy[key] for key in ("repository", "workflow", "execution"))
     fields(repo, "provider id target_branch", reason)
     fields(workflow, "path sha256 plan_sha256", reason)
@@ -57,6 +58,17 @@ def load_policy(path):
             for name, checksum in paths.items()), reason)
     age = policy["max_age_seconds"]
     require(type(age) is int and 1 <= age <= 86_400, reason)
+    if policy["schema"] == 2:
+        resume = policy["resume"]
+        reason = "POLICY_RESUME_SCHEMA"
+        fields(resume, "max_depth max_bytes max_job_age_seconds inputs", reason)
+        for key, upper in (("max_depth", 16), ("max_bytes", 64 * 1024 * 1024),
+                           ("max_job_age_seconds", 86_400)):
+            require(type(resume[key]) is int and 1 <= resume[key] <= upper, reason)
+        inputs = resume["inputs"]
+        require(type(inputs) is dict and all(matches(JOB, job) and type(pins) is list
+                and all(type(name) is str and name in paths for name in pins)
+                and len(set(pins)) == len(pins) for job, pins in inputs.items()), reason)
     return policy
 
 
@@ -87,6 +99,9 @@ def verify_plan(policy, plan, identity, source):
     require(exact_plan_id(plan) == workflow["plan_sha256"], "POLICY_PLAN_MISMATCH")
     require(identity["runner_sha256"] == policy["execution"]["runner_sha256"], "POLICY_RUNNER_MISMATCH")
     require(set(policy["required_jobs"]) <= {job.id for job in plan.jobs}, "POLICY_REQUIRED_JOB_MISSING")
+    if policy["schema"] == 2:
+        require(policy["resume"]["inputs"].keys() <= {job.id for job in plan.jobs},
+                "POLICY_RESUME_UNKNOWN_JOB")
     # Inspect the bytes delivered to the guest, including Git archive attributes.
     with tarfile.open(source, mode="r:") as archive:
         for path, checksum in policy["protected_paths"].items():

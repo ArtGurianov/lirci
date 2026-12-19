@@ -10,6 +10,7 @@ import selectors
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import time
 import uuid
@@ -18,7 +19,7 @@ import yaml
 
 from .isolation import host_shares, resource_namespace
 from .model import Refused, canonical, digest
-from .receipt import LOG_LIMIT, private_dir, write_atomic
+from .receipt import LOG_LIMIT, load_unique, private_dir, read_at, write_atomic
 from .workflow import Loader
 
 LIMA_HOME = ".local-ci-runner-lima"
@@ -180,15 +181,17 @@ class Lima:
         self.env = {"HOME": str(Path.home()), "LIMA_HOME": str(self.home),
                     "PATH": os.environ.get("PATH", PATH), "LC_ALL": "C"}
         self.fingerprint = None
+        self._generation_record = None
+        self._generation_before = None
 
     def execute(self, script, seconds, limit, stdin=None):
         return bounded([self.command, "shell", "--workdir=/tmp", INSTANCE, "--",
                         "/bin/bash", "--noprofile", "--norc", "-c", script],
                        self.env, seconds, limit, stdin)
 
-    def verify(self):
+    def verify(self, *, leased=False):
         with private_dir(self.home):
-            if os.path.lexists(self.dirty):
+            if not leased and os.path.lexists(self.dirty):
                 raise Refused("LIMA_PREVIOUS_RUN_UNCLEAN: follow the documented recovery procedure")
             config = self.home / "_config"
             for name in ("default.yaml", "override.yaml"):
@@ -203,7 +206,6 @@ class Lima:
                 # Lima may write this non-secret configuration mode 0644 inside private LIMA_HOME.
                 in_fd = os.open("lima.yaml", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
                 with os.fdopen(in_fd, "rb") as stream:
-                    import stat
                     info = os.fstat(stream.fileno())
                     if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
                         raise Refused("LIMA_CONFIG_REFUSED")
@@ -226,6 +228,36 @@ class Lima:
         self.fingerprint = digest(canonical(value))
         return value
 
+    def _generation_identity(self):
+        disk = (self.home / INSTANCE / "disk").lstat()
+        if not stat.S_ISREG(disk.st_mode) or disk.st_uid != os.getuid() or disk.st_mode & 0o022:
+            raise Refused("LIMA_GENERATION_DISK_REFUSED")
+        code, boot = self.execute("cat /proc/sys/kernel/random/boot_id", 10, 128)
+        if code or not re.fullmatch(rb"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\n", boot):
+            raise Refused("LIMA_GENERATION_BOOT_UNCONFIRMED")
+        return [disk.st_dev, disk.st_ino, round(disk.st_birthtime * 1_000_000)], boot.decode("ascii").strip()
+
+    def _write_generation(self, record, *, closed):
+        write_atomic(self.home, "resume-generation.json", canonical({**record, "closed": closed}))
+
+    def generation(self):
+        disk, boot = self._generation_identity()
+        record = self._generation_before
+        if record and record["disk"] == disk and record["closed"]:
+            raise Refused("LIMA_GENERATION_CLOSED: recreate and requalify the dedicated VM")
+        if not record or (record["disk"], record["boot"], record["runtime"]) != (disk, boot, self.fingerprint):
+            record = {"disk": disk, "boot": boot, "runtime": self.fingerprint, "id": uuid.uuid4().hex}
+        self._write_generation(record, closed=True)
+        self._generation_record = record
+        return record["id"]
+
+    def confirm_generation(self):
+        record = self._generation_record
+        self.verify(leased=True)
+        disk, boot = self._generation_identity()
+        if (disk, boot, self.fingerprint) != (record["disk"], record["boot"], record["runtime"]):
+            raise Refused("LIMA_GENERATION_CHANGED_DURING_RUN")
+
     @contextmanager
     def lease(self):
         with private_dir(self.home) as directory:
@@ -236,7 +268,20 @@ class Lima:
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError as error:
                     raise Refused("LIMA_BUSY") from error
+                self._generation_record = self._generation_before = None
+                try:
+                    old = load_unique(read_at(directory, "resume-generation.json", 4096))
+                except FileNotFoundError:
+                    old = None
+                if old is not None:
+                    if (type(old) is not dict or old.keys() != {"disk", "boot", "runtime", "id", "closed"}
+                            or type(old["closed"]) is not bool):
+                        raise Refused("LIMA_GENERATION_RECORD_INVALID")
+                    self._generation_before = old
+                    self._write_generation(old, closed=True)
                 self.verify()
+                if old and not old["closed"]:
+                    self._generation_record = old
                 write_atomic(self.home, self.dirty.name, b"An attempt may still be active. Read docs.\n")
                 finished = []
                 try:
@@ -245,6 +290,8 @@ class Lima:
                     if finished == [True]:
                         os.unlink(self.dirty)
                         os.fsync(directory)
+                        if self._generation_record is not None:
+                            self._write_generation(self._generation_record, closed=False)
             finally:
                 os.close(fd)
 

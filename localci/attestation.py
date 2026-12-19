@@ -1,13 +1,14 @@
-"""Offline policy evaluation for fresh, controller-authorized runs."""
+"""Offline policy evaluation for controller-authorized attempts."""
 
 from contextlib import contextmanager
 from pathlib import Path
 import sqlite3
 from time import time
 
+from . import evidence
 from .backend import workload
-from .intent import issue, read_intent, transaction
-from .model import Refused, canonical, digest, exact_plan_id
+from .intent import insert_intent, issue, read_intent, transaction
+from .model import HEX256, Refused, canonical, digest, exact_plan_id
 from .policy import load_candidate, load_policy, matches, require, require_external_inputs, verify_plan
 from .receipt import ATTEMPT, verify
 from .scheduler import schedule
@@ -17,17 +18,19 @@ from .workflow import parse
 
 def add_arguments(parser):
     commands = parser.add_subparsers(dest="attest_action", required=True)
-    for action in ("run", "verify"):
+    for action in ("run", "resume", "verify", "evidence"):
         sub = commands.add_parser(action)
         sub.add_argument("--repo", type=Path, required=True, help="operator-selected local Git checkout")
         sub.add_argument("--policy", type=Path, required=True, help="private policy JSON")
         sub.add_argument("--candidate", type=Path, required=True, help="private, current candidate JSON")
         sub.add_argument("--state", type=Path, required=True, help="private controller state directory")
-        if action == "run":
+        if action in ("run", "resume"):
             sub.add_argument("--trusted-code", action="store_true")
             sub.add_argument("--parallel", type=int, default=2, choices=[1, 2, 4])
+            if action == "resume":
+                sub.add_argument("--parent", required=True, help="explicit sealed parent receipt SHA-256")
         else:
-            sub.add_argument("--request", required=True, help="request ID from attest run")
+            sub.add_argument("--request", required=True, help="request ID from attest run or resume")
 
 
 @contextmanager
@@ -101,6 +104,91 @@ def evaluate(args, policy, context, clock):
     return decision, 1 if failed else 0
 
 
+def run_sealed(args, policy, context, backend_factory, clock):
+    require(args.trusted_code, "TRUSTED_CODE_CONFIRMATION_REQUIRED")
+    parent_sha = getattr(args, "parent", None)
+    require(parent_sha is None or matches(HEX256, parent_sha), "INVALID_PARENT_RECEIPT_SHA256")
+    with prepared(args.repo, policy, context["candidate"]) as (plan, identity, source):
+        backend = backend_factory()
+        with backend.lease() as finish:
+            if backend.fingerprint != identity["backend_sha256"]:
+                finish.append(True)
+                raise Refused("POLICY_BACKEND_MISMATCH")
+            contract = evidence.contract_for(context, identity, backend.generation(), plan, policy)
+            try:
+                with transaction(args.state, initialize=True) as db:
+                    evidence.initialize(db)
+                    now = clock()
+                    require(trusted_context(args, now)[1] == context, "RUN_INTENT_CONTEXT_CHANGED")
+                    parent = evidence.read_chain(db, parent_sha, contract, now, extra_depth=1)
+                    previous = evidence.reusable(db, parent, contract, now)
+                    request, attempt = insert_intent(db, context, now, policy["max_age_seconds"])
+                    auth = evidence.authorization(contract, read_intent(db, request, context, now), parent_sha)
+                    db.execute("INSERT INTO evidence_v2 (request_id, authorization) VALUES (?, ?)",
+                               (request, canonical(auth)))
+                directory = args.state / request
+                directory.mkdir(mode=0o700)
+            except (Refused, OSError, sqlite3.Error):
+                finish.append(True)  # No job was started.
+                raise
+            timestamps = {}
+
+            def observed(job):
+                timestamps[job] = clock()
+
+            _, complete, infra = schedule(plan, directory, identity, attempt, backend, source,
+                                          args.parallel, previous, observe=observed)
+            require(complete and not infra, "INCOMPLETE_OR_INTERRUPTED_RUN")
+            raw, rows, logs = verify(directory, plan, identity)
+            require(raw["attempt"] == attempt, "RUN_INTENT_ATTEMPT_MISMATCH")
+            backend.confirm_generation()
+            finish.append(True)
+    with transaction(args.state) as db:
+        now = clock()
+        require(trusted_context(args, now)[1] == context, "RUN_INTENT_CONTEXT_CHANGED")
+        read_intent(db, request, context, now)
+        verified = evidence.seal(db, request, auth, rows, logs, timestamps, parent, now)
+    passed = all(row["status"] == "pass" for row in verified.rows.values())
+    return {"schema": 2, "request_id": request, "receipt_sha256": verified.sha,
+            "execution": "pass" if passed else "fail", "provenance": verified.provenance()}, 0 if passed else 1
+
+
+def evaluate_sealed(args, policy, context, clock):
+    request = args.request
+    require(matches(ATTEMPT, request), "INVALID_REQUEST_ID")
+    with prepared(args.repo, policy, context["candidate"]) as (plan, identity, _):
+        with transaction(args.state) as db:
+            now = clock()
+            require(trusted_context(args, now)[1] == context, "RUN_INTENT_CONTEXT_CHANGED")
+            if args.attest_action == "evidence":
+                intent = db.execute("SELECT * FROM intents_v1 WHERE request_id = ?", (request,)).fetchone()
+                require(intent is not None, "UNKNOWN_RUN_INTENT")
+            else:
+                intent = read_intent(db, request, context, now)
+            require(intent["receipt_sha"] is not None, "RUN_INTENT_UNSEALED")
+            stored = evidence.request_contract(db, request)
+            contract = evidence.contract_for(context, identity, stored["generation"], plan, policy)
+            require(stored == contract, "EVIDENCE_IDENTITY_MISMATCH")
+            result = evidence.verified_decision_evidence(db, intent["receipt_sha"], contract, now)
+            require(result.receipt["authorization"]["request"] == request, "EVIDENCE_REQUEST_MISMATCH")
+            if args.attest_action == "evidence":
+                return {"schema": 2, "receipt_sha256": result.sha, "receipt": result.receipt,
+                        "origins": {job: {"result_sha256": sha, "completed_at": completed}
+                                    for job, (sha, completed) in result.origins.items()}}, 0
+            failed = sorted(name for name, row in result.rows.items() if row["status"] != "pass")
+            now = clock()
+            require(trusted_context(args, now)[1] == context, "RUN_INTENT_CONTEXT_CHANGED")
+            read_intent(db, request, context, now)
+            evidence.require_current_results(result, contract, now)
+            decision = {"schema": 2, "decision": "refused" if failed else "eligible",
+                        "failed_jobs": failed, "request_id": request,
+                        "issued_at": intent["issued_at"], "expires_at": intent["expires_at"], "decided_at": now,
+                        **context, "execution_identity": identity, "receipt_sha256": result.sha,
+                        "provenance": result.provenance()}
+            db.execute("UPDATE intents_v1 SET decision = ? WHERE request_id = ?", (canonical(decision), request))
+    return decision, 1 if failed else 0
+
+
 def trusted_context(args, now):
     policy = load_policy(args.policy)
     candidate = load_candidate(args.candidate, policy, now)
@@ -111,6 +199,11 @@ def dispatch(args, backend_factory, clock=lambda: int(time())):
     require_external_inputs(args.repo, args.policy, args.candidate, args.state)
     policy, context = trusted_context(args, clock())
     try:
+        if policy["schema"] == 2:
+            if args.attest_action in ("run", "resume"):
+                return run_sealed(args, policy, context, backend_factory, clock)
+            return evaluate_sealed(args, policy, context, clock)
+        require(args.attest_action in ("run", "verify"), "ATTESTED_RESUME_POLICY_REQUIRED")
         if args.attest_action == "run":
             return run(args, policy, context, backend_factory, clock)
         return evaluate(args, policy, context, clock)
