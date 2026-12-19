@@ -78,7 +78,7 @@ def profile(data):
         doc = yaml.load(data, Loader=Loader)
     except (yaml.YAMLError, RecursionError) as error:
         raise Refused("LIMA_CONFIG_REFUSED") from error
-    if (type(doc) is not dict or doc.keys() - {"rosetta"} != PROFILE_FIELDS or doc["arch"] != "aarch64"
+    if (type(doc) is not dict or doc.keys() - {"rosetta", "networkOpts"} != PROFILE_FIELDS or doc["arch"] != "aarch64"
             or doc["vmType"] != "vz" or doc["plain"] is not True or doc["mounts"] != []
             or doc["ssh"] != {"forwardAgent": False, "loadDotSSHPubKeys": False}
             or doc["containerd"] != {"system": False, "user": False}):
@@ -86,6 +86,10 @@ def profile(data):
     # Python equality allows 0 == False; check schema explicitly.
     if any(v is not False for key in ("ssh", "containerd") for v in doc[key].values()):
         raise Refused("LIMA_CONFIG_REFUSED")
+    if "networkOpts" in doc:
+        network = doc["networkOpts"]
+        if type(network) is not dict or network.keys() != {"hostLoopback"} or network["hostLoopback"] is not False:
+            raise Refused("LIMA_CONFIG_REFUSED: networkOpts must disable host loopback")
     if "rosetta" in doc:
         rosetta = doc["rosetta"]
         if (type(rosetta) is not dict or rosetta.keys() != ROSETTA_PROFILE.keys()
@@ -241,19 +245,25 @@ class Lima:
                     config_data = stream.read(32769)
             finally:
                 os.close(fd)
-            rosetta = "rosetta" in profile(config_data)
+            settings = profile(config_data)
         code, version = bounded([self.command, "--version"], self.env, 10, 4096)
         if code:
             raise Refused("LIMA_VERSION_UNAVAILABLE")
         version_match = re.search(rb"\b(\d+)\.(\d+)\.(\d+)\b", version)
         if not version_match or int(version_match[1]) != 2:
             raise Refused("LIMA_VERSION_UNSUPPORTED: use Lima 2.x")
+        host_loopback_disabled = "networkOpts" in settings
+        if host_loopback_disabled and int(version_match[2]) < 3:
+            raise Refused("LIMA_VERSION_UNSUPPORTED: disabling host loopback requires Lima 2.3 or later")
+        rosetta = "rosetta" in settings
         code, output = self.execute(ROSETTA_PROBE if rosetta else QEMU_PROBE, 30, 128 * 1024)
         if code:
             raise Refused("LIMA_PROBE_FAILED: check the VM and provisioning; see acceptance docs")
         runtime = check_probe(output, rosetta=rosetta)
         value = {"runtime": runtime, "lima": version.decode("ascii").strip(),
                  "config_sha256": digest(config_data), "instance": INSTANCE}
+        if host_loopback_disabled:
+            value["host_loopback"] = False
         self.fingerprint = digest(canonical(value))
         return value
 

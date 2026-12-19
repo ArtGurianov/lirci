@@ -3,6 +3,8 @@ arch: aarch64
 vmType: vz
 plain: true
 mounts: []
+networkOpts:
+  hostLoopback: false
 rosetta:
   enabled: true
   # Provision below to mount only the Apple runtime, read-only, without AOT sharing.

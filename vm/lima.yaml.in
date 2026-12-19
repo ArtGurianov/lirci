@@ -3,6 +3,8 @@ arch: aarch64
 vmType: vz
 plain: true
 mounts: []
+networkOpts:
+  hostLoopback: false
 containerd:
   system: false
   user: false

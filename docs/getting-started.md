@@ -1,6 +1,6 @@
 # Get started on Apple Silicon
 
-Start from the demo checkout in the [README quickstart](../README.md#run-the-synthetic-demo). Homebrew installs Git and Lima with `lirci`. You also need GnuPG to verify the Ubuntu image. Keep a dedicated Lima home at `~/.local-ci-runner-lima`. The shipped template uses plain mode, disables host mounts and SSH agent forwarding, and installs rootful Docker inside the guest.
+Start from the demo checkout in the [README quickstart](../README.md#run-the-synthetic-demo). Homebrew installs Git and Lima with `lirci`. You also need GnuPG to verify the Ubuntu image. Keep a dedicated Lima home at `~/.local-ci-runner-lima`. The shipped templates use plain mode, disable host mounts and SSH agent forwarding, and install rootful Docker inside the guest. They require Lima 2.3 or later to block guest access to the Mac's loopback services. [Lima network configuration](https://lima-vm.io/docs/config/network/user/)
 
 ## Verify and pin Ubuntu
 
@@ -25,7 +25,7 @@ limactl start --name=local-ci-v01 --tty=false "$LIMA_HOME/local-ci-v01.yaml"
 )
 ```
 
-Return to [run the workflow and inspect the receipt](../README.md#run-the-workflow-and-inspect-the-receipt). If `lirci doctor` refuses the VM, check the dedicated profile and provisioning before running any jobs.
+Return to [run the workflow and inspect the receipt](../README.md#run-the-workflow-and-inspect-the-receipt). If `lirci doctor` refuses the VM, check the dedicated profile and provisioning before running any jobs. On an existing dedicated instance, apply `networkOpts.hostLoopback: false` while the VM is stopped, then restart it and check that `lirci doctor --json` reports `"host_loopback": false`. Use a fresh run after changing the VM profile.
 
 ## Use the Rosetta profile for AMD64 jobs
 

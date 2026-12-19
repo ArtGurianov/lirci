@@ -4,10 +4,12 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import tarfile
 import unittest
+from unittest.mock import patch
 
-from localci.backend import bounded, check_probe, profile, workload
+from localci.backend import Lima, bounded, check_probe, profile, workload
 from localci.model import Job, Refused, Step
 
 
@@ -31,6 +33,42 @@ class BackendTests(unittest.TestCase):
                       text.replace("loadDotSSHPubKeys: false", "loadDotSSHPubKeys: 0")):
             with self.assertRaises(Refused):
                 profile(after.encode())
+
+    def test_host_loopback_setting_is_optional_and_must_be_boolean_false(self):
+        for path in ("vm/lima.yaml.in", "vm/lima-rosetta.yaml.in"):
+            text = Path(path).read_text().replace("@IMAGE_SHA256@", "d" * 64)
+            self.assertIs(profile(text.encode())["networkOpts"]["hostLoopback"], False)
+            legacy = text.replace("networkOpts:\n  hostLoopback: false\n", "")
+            self.assertNotIn("networkOpts", profile(legacy.encode()))
+            for value in ("true", "0", "null", '"false"', "false\n  other: false"):
+                with self.subTest(path=path, value=value), self.assertRaisesRegex(Refused, "networkOpts"):
+                    profile(text.replace("hostLoopback: false", f"hostLoopback: {value}").encode())
+
+    def test_doctor_checks_lima_version_before_reporting_host_loopback_disabled(self):
+        text = Path("vm/lima.yaml.in").read_text().replace("@IMAGE_SHA256@", "d" * 64)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            instance = root / ".local-ci-runner-lima/local-ci-v01"
+            instance.mkdir(parents=True, mode=0o700)
+            instance.parent.chmod(0o700)
+            config = instance / "lima.yaml"
+            config.write_text(text)
+            with (patch("localci.backend.Path.home", return_value=root),
+                  patch("localci.backend.platform.system", return_value="Darwin"),
+                  patch("localci.backend.platform.machine", return_value="arm64"),
+                  patch("localci.backend.shutil.which", return_value="/test/limactl"),
+                  patch("localci.backend.bounded") as version,
+                  patch.object(Lima, "execute", return_value=(0, probe("/dev/root / ext4 rw 0 0\n"))) as shell):
+                backend = Lima()
+                version.return_value = (0, b"limactl version 2.2.0\n")
+                with self.assertRaisesRegex(Refused, "requires Lima 2.3"):
+                    backend.verify()
+                shell.assert_not_called()
+                version.return_value = (0, b"limactl version 2.3.1\n")
+                self.assertIs(backend.verify()["host_loopback"], False)
+                config.write_text(text.replace("networkOpts:\n  hostLoopback: false\n", ""))
+                version.return_value = (0, b"limactl version 2.2.0\n")
+                self.assertNotIn("host_loopback", backend.verify())
 
     def test_probe_rejects_host_share_missing_mounts_rootless_engine(self):
         check_probe(probe("/dev/root / ext4 rw 0 0\n"))
