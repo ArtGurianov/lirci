@@ -62,6 +62,51 @@ class SealedEvidenceTests(unittest.TestCase):
     def verify(self, attempt):
         return self.call("verify", "--request", attempt["request_id"])
 
+    def test_external_delivery_reconciles_ambiguous_write_and_checks_provider(self):
+        from localci.external_checks import deliver as deliver_external
+
+        self.policy["repository"]["provider"] = "gitlab"
+        self.fixture.candidate["provider"] = "gitlab"
+        self.fixture.write_inputs()
+        run, _ = self.attempt()
+        decision = self.verify(run)
+        request = run["request_id"]
+        config = {"provider": "gitlab", "repository_id": 123, "target_branch": "main",
+                  "policy_sha256": decision["policy_sha256"]}
+
+        class LostResponse:
+            row = None
+            creates = 0
+
+            def verify(self, candidate):
+                return "topic"
+
+            def inspect(self, sha, ref, name):
+                return self.row
+
+            def create(self, sha, ref, name, eligible):
+                self.creates += 1
+                self.row = (123, "success")
+                raise Refused("ADVISORY_RESPONSE_UNCONFIRMED")
+
+            def validate(self, row, sha, ref, name, eligible):
+                if row is None:
+                    raise Refused("ADVISORY_STATUS_MISMATCH")
+                return row
+
+        service = LostResponse()
+        with self.assertRaisesRegex(Refused, "PUBLISHER_DECISION_MISMATCH"):
+            deliver_external(self.state, {**config, "provider": "bitbucket"}, request, service,
+                             clock=lambda: self.now)
+        with self.assertRaisesRegex(Refused, "ADVISORY_RESPONSE_UNCONFIRMED"):
+            deliver_external(self.state, config, request, service, clock=lambda: self.now)
+        result = deliver_external(self.state, config, request, service, clock=lambda: self.now)
+        self.assertEqual((result["status_id"], service.creates), (123, 1))
+        service.row = None
+        with self.assertRaisesRegex(Refused, "ADVISORY_STATUS_MISMATCH"):
+            deliver_external(self.state, config, request, service, clock=lambda: self.now)
+        self.assertEqual(service.creates, 1)
+
     def replace_receipt(self, attempt, mutate):
         request = attempt["request_id"]
         with transaction(self.state) as db:

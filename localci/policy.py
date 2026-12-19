@@ -34,6 +34,13 @@ def path_is_relative(value):
             and all(part not in {"", ".", "..", ".git"} for part in value.split("/")))
 
 
+def repository_id(provider, value):
+    if provider in ("github", "gitlab"):
+        return type(value) is int and value > 0
+    return provider == "bitbucket" and matches(
+        re.compile(r"\{[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\}"), value)
+
+
 def load_policy(path):
     policy = read_document(path)
     reason = "POLICY_SCHEMA"
@@ -44,7 +51,8 @@ def load_policy(path):
     fields(repo, "provider id target_branch", reason)
     fields(workflow, "path sha256 plan_sha256", reason)
     fields(runtime, "runner_sha256 backend_sha256", reason)
-    require(repo["provider"] == "github" and type(repo["id"]) is int and repo["id"] > 0
+    require((repo["provider"] == "github" or policy["schema"] == 2)
+            and repository_id(repo["provider"], repo["id"])
             and path_is_relative(repo["target_branch"]), reason)
     require(type(workflow["path"]) is str, reason)
     workflow_path(workflow["path"])
@@ -75,12 +83,15 @@ def load_policy(path):
 def load_candidate(path, policy, now):
     candidate = read_document(path)
     reason = "CANDIDATE_SCHEMA"
-    fields(candidate, "schema repository_id target_branch pull_request head_sha base_sha observed_at", reason)
+    repo = policy["repository"]
+    external = repo["provider"] != "github"
+    expected = "schema repository_id target_branch pull_request head_sha base_sha observed_at"
+    fields(candidate, expected + (" provider" if external else ""), reason)
+    require(candidate.get("provider", "github") == repo["provider"], reason)
     require(type(candidate["schema"]) is int and candidate["schema"] == 1
-            and type(candidate["repository_id"]) is int and type(candidate["pull_request"]) is int
+            and repository_id(repo["provider"], candidate["repository_id"]) and type(candidate["pull_request"]) is int
             and candidate["pull_request"] > 0 and type(candidate["observed_at"]) is int
             and all(matches(SHA1, candidate[key]) for key in ("head_sha", "base_sha")), reason)
-    repo = policy["repository"]
     require(candidate["repository_id"] == repo["id"] and candidate["target_branch"] == repo["target_branch"],
             "CANDIDATE_TARGET_MISMATCH")
     require(0 <= now - candidate["observed_at"] <= policy["max_age_seconds"], "STALE_CANDIDATE_SNAPSHOT")

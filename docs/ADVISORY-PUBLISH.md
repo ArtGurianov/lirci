@@ -33,3 +33,29 @@ lirci publish-check --config "$operator/publisher.json" --key "$operator/app.pem
 An eligible decision produces `success`. A complete failed run with a verified refusal produces `failure`. The output includes the conclusion and check run ID. The command refuses stale or superseded decisions and verifies the current head and base before delivery. Logs stay in the local receipt.
 
 For retry, use the same request ID and state directory. A lost response after creation can be reconciled to a unique matching check. If GitHub cannot confirm a unique check, LIRCI leaves delivery unresolved and refuses a second create. Start a fresh authorized run after investigating an unresolved request. Requests already associated with the private beta check stay with that check. Use a new authorized attempt for the advisory context.
+
+## GitLab.com and Bitbucket Cloud
+
+Use an attested-resume schema 2 policy with `repository.provider` set to
+`gitlab` or `bitbucket`. The candidate keeps schema 1 and adds the same
+`provider` field. Set `repository_id` to the numeric GitLab project ID or
+the brace-delimited lowercase Bitbucket repository UUID. Observe both current
+branch tips. Use same-repository requests in a private repository.
+
+Run and verify the attestation, then pass the same state and request to
+`publish-check`. For these providers `--key` reads a mode-0600 token file in a
+private directory. Keep credentials outside the candidate checkout.
+
+The publisher configuration uses schema 1 with `provider`, `repository_id`,
+`target_branch` and `policy_sha256`. GitLab also requires the numeric
+`pipeline_id` of an existing external pipeline for this exact source ref and
+SHA, plus the numeric `actor_id` of the publishing account. Bitbucket instead
+requires `repository` in `workspace/slug` form. Use credentials restricted to
+the intended repository. No branch protection or merge settings are changed.
+
+The publisher uses a stable status name or key per request. A confirmed retry
+returns the existing status. A lost or ambiguous response is reconciled by
+reading the expected status. If it is absent or mismatched, delivery stops
+with the original creation intent preserved. Bitbucket build-status responses
+do not establish the identity of the original author independently of the
+operator-owned delivery ledger and repository token.

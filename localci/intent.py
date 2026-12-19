@@ -50,6 +50,8 @@ def insert_intent(db, context, now, max_age):
     candidate = context["candidate"]
     # One stream per pull request. Changing base, branch, head or policy supersedes old evidence.
     target = f'{candidate["repository_id"]}/{candidate["pull_request"]}'
+    if "provider" in candidate:
+        target = candidate["provider"] + "/" + target
     request_id, attempt = uuid4().hex, uuid4().hex
     db.execute("""INSERT INTO intents_v1
         (request_id, target, context, issued_at, expires_at, attempt) VALUES (?, ?, ?, ?, ?, ?)""",

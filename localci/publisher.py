@@ -24,7 +24,7 @@ LEGACY_CHECK_NAME = "LIRCI beta (optional)"
 
 def add_arguments(parser):
     parser.add_argument("--config", type=Path, required=True, help="private advisory publisher configuration")
-    parser.add_argument("--key", type=Path, required=True, help="private GitHub App PEM")
+    parser.add_argument("--key", type=Path, required=True, help="private GitHub App PEM or provider API token")
     parser.add_argument("--state", type=Path, required=True, help="trusted controller state")
     parser.add_argument("--request", required=True, help="request ID from attest verify")
 
@@ -74,6 +74,7 @@ def current_decision(db, request, config, now):
     candidate = decision["candidate"]
     require(decision["schema"] in (1, 2) and decision["request_id"] == request
             and decision["receipt_sha256"] == row["receipt_sha"]
+            and candidate.get("provider", "github") == config.get("provider", "github")
             and candidate == context["candidate"] and candidate["repository_id"] == config["repository_id"]
             and candidate["target_branch"] == config["target_branch"]
             and decision["policy_sha256"] == context["policy_sha256"] == config["policy_sha256"]
@@ -186,6 +187,10 @@ def dispatch(args):
         info = os.stat(args.key.name, dir_fd=directory, follow_symlinks=False)
         require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
                 and info.st_nlink == 1 and not info.st_mode & 0o077, "UNSAFE_GITHUB_APP_KEY")
+    document = read_document(args.config)
+    if type(document) is dict and document.get("provider") in ("gitlab", "bitbucket"):
+        from .external_checks import dispatch as external_dispatch
+        return external_dispatch(args, document)
     config = read_config(args.config)
     token = app_token(config, args.key)
     return deliver(args.state, config, args.request, GitHub(config["repository"], token))
