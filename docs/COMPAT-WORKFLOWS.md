@@ -63,3 +63,40 @@ List job IDs that must pass in `required_jobs`. A conditional skip is allowed fo
 Use the existing `lirci attest run`, `lirci attest resume`, `lirci attest evidence`, and `lirci attest verify` commands. Each run or resume obtains a new authorization. The private controller ledger seals job details and artifact bytes with the evidence. The policy byte limit covers these bytes as well as logs and receipt metadata. A diagnostic `compat` receipt cannot be used as an attested parent.
 
 The adapter's `reuse` list is empty by default. Add each job approved for reuse explicitly. If a job exceeds the 4 MiB log limit, LIRCI marks it as an infrastructure failure and stops the run.
+
+## Optional project manifest
+
+Put `lirci.yml` in the reviewed launcher to provide diagnostic launch profiles. The adapter still selects the workflow and defines the runtime and reuse rules.
+
+```yaml
+schema: 1
+adapter: scripts/ci-local/lirci.json
+resources:
+  file: lirci.resources.yml
+  profile: default
+profiles:
+  default:
+    parallel: 2
+  sequential:
+    parallel: 1
+  fast:
+    parallel: 4
+```
+
+`schema` and `adapter` are required. `resources` and `profiles` are optional. A profile controls the number of scheduling slots (1, 2, or 4). When `--profile` is omitted, LIRCI uses the manifest's `default` profile if present, or two slots otherwise. An explicit `--parallel` on `run` or `resume` takes precedence. All profiles use the full graph selected by the workflow and event.
+
+```sh
+lirci config validate --manifest lirci.yml
+lirci config show --resolved --repo . --launcher "$reviewed_launcher" \
+  --manifest lirci.yml --profile fast --parallel 2
+lirci compat plan --repo . --head "$head" --base "$base" --launcher "$reviewed_launcher" \
+  --manifest lirci.yml --profile fast
+lirci compat run --repo . --head "$head" --base "$base" --launcher "$reviewed_launcher" \
+  --manifest lirci.yml --profile fast --trusted-code --out "$first"
+```
+
+`validate` checks the local YAML so it can be used before committing. `show --resolved` and all four `compat` commands read the repository-relative manifest path from the exact launcher commit. They preserve the explicit source arguments and trust confirmation. Use either `--manifest` or `--adapter`. Commands without `--manifest` keep their existing behavior.
+
+The optional `resources` reference is shown alongside the resolved execution settings. Pass its file and profile explicitly to `lirci cache warm --config lirci.resources.yml --profile default` when you want to preload those resources. Validation checks the reference syntax. The cache command validates the resource file and its selected profile. `config validate`, `config show` and `compat plan` run offline without starting the VM or warming the cache.
+
+`compat resume` and `compat inspect` accept the same manifest selection. A receipt generated using explicit flags can be resumed or inspected with an equivalent manifest and vice versa. The receipt format and identity checks stay the same, including the runner, launcher, effective adapter, checkout and runtime checks. The manifest checksum in `config show --resolved` identifies the reviewed YAML for reference. It is not a new receipt field. The manifest is unavailable to `attest`, which continues to use its trusted policy.

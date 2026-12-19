@@ -5,7 +5,7 @@ import re
 import subprocess
 import uuid
 
-from . import compat
+from . import compat, project_config
 from .case_runtime import Runtime, git_bundle
 from .cases import Cases
 from .model import Job, Plan, Refused, canonical, digest, pinned_image
@@ -26,12 +26,13 @@ def add_arguments(parser):
         sub.add_argument("--base", required=True)
         sub.add_argument("--checkout", help="explicit integration commit, when the workflow requires it")
         sub.add_argument("--launcher", required=True, help="exact independently reviewed launcher commit")
-        sub.add_argument("--adapter", default="scripts/ci-local/lirci.json")
+        sub.add_argument("--adapter")
+        project_config.add_selection(sub)
         sub.add_argument("--base-ref", default="main")
         sub.add_argument("--event", default="pull_request", choices=("pull_request", "push", "workflow_dispatch"))
         if action in ("run", "resume"):
             sub.add_argument("--out", type=Path, required=True)
-            sub.add_argument("--parallel", type=int, default=2, choices=(1, 2, 4))
+            project_config.add_parallel(sub)
             sub.add_argument("--trusted-code", action="store_true")
         if action in ("resume", "inspect"):
             sub.add_argument("--receipt", type=Path, required=True)
@@ -114,6 +115,8 @@ def successful(receipt):
 
 def dispatch(args, backend_factory):
     action = args.compat_action
+    settings = project_config.resolve(args)["settings"]
+    args.adapter = settings["adapter"]["value"]
     checkout, compiled, identity, profile, plan = prepare(args)
     reuse = compiled["reuse"]
     if action == "plan":
@@ -144,8 +147,8 @@ def dispatch(args, backend_factory):
         with source as bundle:
             runtime.stage(bundle)
         results = Cases(compiled, args.out, backend=runtime, replay=replay, reuse=reuse)
-        _, complete, infra = schedule(plan, args.out, identity, attempt, backend, None, args.parallel,
-                                      previous, case_driver=results)
+        _, complete, infra = schedule(plan, args.out, identity, attempt, backend, None,
+                                      settings["parallel"]["value"], previous, case_driver=results)
         receipt, _, _ = verify(args.out, plan, identity, allow_partial=not complete, case_driver=results)
         if not infra:
             runtime.dispose()

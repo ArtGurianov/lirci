@@ -69,7 +69,7 @@ python -m pip install .
 ## Reference
 
 - [Supported workflow syntax](docs/GRAMMAR.md)
-- [Reviewed workflow adapters and sealed compatibility evidence](docs/COMPAT-WORKFLOWS.md)
+- [Reviewed workflow adapters, optional project profiles, and sealed compatibility evidence](docs/COMPAT-WORKFLOWS.md)
 - [Preload pinned images and Playwright](docs/RESOURCE-CACHE.md)
 - [Attested resume and sealed job provenance](docs/ATTESTED-RESUME.md)
 - [VM trust model and interrupted-run recovery](docs/TRUST.md)
