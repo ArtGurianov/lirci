@@ -13,6 +13,8 @@ Run and resume locally without a hosting account. Use [reviewed project workflow
 ## Install with Homebrew
 
 On Apple Silicon macOS, run these commands from a native arm64 shell.
+For the v0.5.0 RC, use the [release wheel](RELEASE-NOTES.md#install-the-release-candidate).
+The Homebrew tap serves the stable release.
 
 ```sh
 brew tap artgurianov/tap
