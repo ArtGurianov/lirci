@@ -1,6 +1,6 @@
 # LIRCI
 
-Resumable local CI with verifiable job provenance and Advisory integrations for GitHub, GitLab.com, and Bitbucket Cloud.
+Local, Isolated, Resumable CI with verifiable job provenance and Advisory integrations for GitHub, GitLab.com, and Bitbucket Cloud.
 
 Run a supported GitHub Actions workflow against an exact local Git commit on Apple Silicon. Jobs execute in a dedicated, plain ARM64 Ubuntu VM managed by Lima. Private receipts let you resume successful jobs on the same commit and compatible runtime.
 
