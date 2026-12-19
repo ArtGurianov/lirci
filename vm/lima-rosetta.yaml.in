@@ -1,0 +1,45 @@
+# Render the two placeholders from an owner-verified Ubuntu aarch64 image.
+arch: aarch64
+vmType: vz
+plain: true
+mounts: []
+rosetta:
+  enabled: true
+  # Provision below to mount only the Apple runtime, read-only, without AOT sharing.
+  binfmt: false
+containerd:
+  system: false
+  user: false
+ssh:
+  forwardAgent: false
+  loadDotSSHPubKeys: false
+images:
+  - location: "https://cloud-images.ubuntu.com/@IMMUTABLE_IMAGE_PATH@"
+    arch: aarch64
+    digest: "sha256:@IMAGE_SHA256@"
+cpus: 4
+memory: "8GiB"
+disk: "40GiB"
+provision:
+  - mode: system
+    script: |
+      #!/bin/bash
+      set -eux
+      export DEBIAN_FRONTEND=noninteractive
+      if ! command -v docker >/dev/null || ! docker buildx version >/dev/null; then
+        apt-get update
+        apt-get install -y --no-install-recommends docker.io docker-buildx curl git
+      fi
+      install -d -m 755 /mnt/lima-rosetta
+      mountpoint -q /mnt/lima-rosetta || mount -t virtiofs -o ro vz-rosetta /mnt/lima-rosetta
+      test -x /mnt/lima-rosetta/rosetta
+      systemctl start systemd-binfmt
+      handlers=/proc/sys/fs/binfmt_misc
+      if [ -e "$handlers/qemu-x86_64" ]; then
+        echo -1 > "$handlers/qemu-x86_64"
+      fi
+      if [ ! -e "$handlers/rosetta" ]; then
+        # Match the x86-64 ELF registration in Lima's VZ Rosetta boot script.
+        echo ':rosetta:M::\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x3e\x00:\xff\xff\xff\xff\xff\xfe\xfe\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff:/mnt/lima-rosetta/rosetta:OCF' > "$handlers/register"
+      fi
+      systemctl enable --now docker

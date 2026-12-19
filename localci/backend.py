@@ -29,6 +29,7 @@ MAX_SCRIPT = 48_000
 IMAGE_ROOT = "https://cloud-images.ubuntu.com/"
 PROFILE_FIELDS = {"arch", "vmType", "plain", "mounts", "containerd", "ssh",
                   "images", "cpus", "memory", "disk", "provision"}
+ROSETTA_PROFILE = {"enabled": True, "binfmt": False}
 
 
 def bounded(argv, env, seconds, limit, stdin=None):
@@ -76,7 +77,7 @@ def profile(data):
         doc = yaml.load(data, Loader=Loader)
     except (yaml.YAMLError, RecursionError) as error:
         raise Refused("LIMA_CONFIG_REFUSED") from error
-    if (type(doc) is not dict or doc.keys() != PROFILE_FIELDS or doc["arch"] != "aarch64"
+    if (type(doc) is not dict or doc.keys() - {"rosetta"} != PROFILE_FIELDS or doc["arch"] != "aarch64"
             or doc["vmType"] != "vz" or doc["plain"] is not True or doc["mounts"] != []
             or doc["ssh"] != {"forwardAgent": False, "loadDotSSHPubKeys": False}
             or doc["containerd"] != {"system": False, "user": False}):
@@ -84,6 +85,11 @@ def profile(data):
     # Python equality allows 0 == False; check schema explicitly.
     if any(v is not False for key in ("ssh", "containerd") for v in doc[key].values()):
         raise Refused("LIMA_CONFIG_REFUSED")
+    if "rosetta" in doc:
+        rosetta = doc["rosetta"]
+        if (type(rosetta) is not dict or rosetta.keys() != ROSETTA_PROFILE.keys()
+                or any(rosetta[key] is not value for key, value in ROSETTA_PROFILE.items())):
+            raise Refused("LIMA_CONFIG_REFUSED: use the dedicated read-only Rosetta template")
     rows = doc["images"]
     if (type(rows) is not list or len(rows) != 1 or type(rows[0]) is not dict
             or rows[0].keys() != {"location", "arch", "digest"}):
@@ -133,7 +139,7 @@ def workload(job, attempt):
 
 
 PROBE = """set -eu
-for tool in bash git tar timeout docker qemu-x86_64-static curl; do command -v "$tool" >/dev/null; done
+for tool in bash git tar timeout docker curl; do command -v "$tool" >/dev/null; done
 test "$(uname -m)" = aarch64
 test -z "${SSH_AUTH_SOCK-}"
 printf '%s\\n' LOCALCI_PROBE_V1
@@ -147,8 +153,27 @@ cat /proc/1/mounts
 """
 
 
-def check_probe(raw):
+QEMU_PROBE = "command -v qemu-x86_64-static >/dev/null || exit 1\n" + PROBE
+ROSETTA_PROBE = """set -eu
+registration=/proc/sys/fs/binfmt_misc/rosetta
+test "$(head -n 1 "$registration")" = enabled
+grep -Fxq 'interpreter /mnt/lima-rosetta/rosetta' "$registration"
+grep -Fxq 'flags: OCF' "$registration"
+test ! -e /proc/sys/fs/binfmt_misc/qemu-x86_64
+test -x /mnt/lima-rosetta/rosetta
+sha256sum /mnt/lima-rosetta/rosetta
+""" + PROBE
+
+
+def check_probe(raw, *, rosetta=False):
     try:
+        translator = None
+        if rosetta:
+            line, raw = raw.split(b"\n", 1)
+            match = re.fullmatch(rb"([a-f0-9]{64})  /mnt/lima-rosetta/rosetta", line)
+            if match is None:
+                raise Refused("LIMA_RUNTIME_REFUSED: Rosetta translator digest missing")
+            translator = match[1].decode("ascii")
         marker, machine, details, buildx, mount_marker, mounts = raw.decode("utf-8").split("\n", 5)
         info = json.loads(details)
         if (marker != "LOCALCI_PROBE_V1" or mount_marker != "LOCALCI_MOUNTS" or
@@ -158,11 +183,14 @@ def check_probe(raw):
                 or not buildx.startswith("github.com/docker/buildx")
                 or not info.get("ID") or not info.get("ServerVersion")
                 or any("rootless" in str(x) for x in info.get("SecurityOptions", []))
-                or host_shares(mounts) or not any(len(line.split()) >= 3 and line.split()[1] == "/"
-                                                for line in mounts.splitlines())):
-            raise Refused("LIMA_RUNTIME_REFUSED: expected Linux aarch64, rootful Docker and no host shares")
-        return {"guest": machine, "daemon": info["ID"], "docker": info["ServerVersion"],
-                "uname": info.get("KernelVersion"), "buildx": buildx}
+                or host_shares(mounts, rosetta=rosetta)
+                or not any(len(line.split()) >= 4 and line.split()[1] == "/" for line in mounts.splitlines())):
+            raise Refused("LIMA_RUNTIME_REFUSED: Linux aarch64, rootful Docker and configured mount policy required")
+        runtime = {"guest": machine, "daemon": info["ID"], "docker": info["ServerVersion"],
+                   "uname": info.get("KernelVersion"), "buildx": buildx}
+        if translator is not None:
+            runtime["rosetta_sha256"] = translator
+        return runtime
     except (UnicodeError, ValueError, TypeError) as error:
         if isinstance(error, Refused):
             raise
@@ -212,17 +240,17 @@ class Lima:
                     config_data = stream.read(32769)
             finally:
                 os.close(fd)
-            profile(config_data)
+            rosetta = "rosetta" in profile(config_data)
         code, version = bounded([self.command, "--version"], self.env, 10, 4096)
         if code:
             raise Refused("LIMA_VERSION_UNAVAILABLE")
         version_match = re.search(rb"\b(\d+)\.(\d+)\.(\d+)\b", version)
         if not version_match or int(version_match[1]) != 2:
             raise Refused("LIMA_VERSION_UNSUPPORTED: use Lima 2.x")
-        code, output = self.execute(PROBE, 30, 128 * 1024)
+        code, output = self.execute(ROSETTA_PROBE if rosetta else QEMU_PROBE, 30, 128 * 1024)
         if code:
             raise Refused("LIMA_PROBE_FAILED: check the VM and provisioning; see acceptance docs")
-        runtime = check_probe(output)
+        runtime = check_probe(output, rosetta=rosetta)
         value = {"runtime": runtime, "lima": version.decode("ascii").strip(),
                  "config_sha256": digest(config_data), "instance": INSTANCE}
         self.fingerprint = digest(canonical(value))

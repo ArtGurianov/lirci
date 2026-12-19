@@ -27,6 +27,12 @@ limactl start --name=local-ci-v01 --tty=false "$LIMA_HOME/local-ci-v01.yaml"
 
 Return to [run the workflow and inspect the receipt](../README.md#run-the-workflow-and-inspect-the-receipt). If `lirci doctor` refuses the VM, check the dedicated profile and provisioning before running any jobs.
 
+## Use the Rosetta profile for AMD64 jobs
+
+On Apple Silicon with Rosetta installed, use `vm/lima-rosetta.yaml.in` in the same setup procedure for a dedicated instance. Keep the verified Ubuntu image path and digest. The template opts in to Apple's VZ translation runtime, mounts it read-only at `/mnt/lima-rosetta`, and registers its AMD64 interpreter in the guest. The standard template uses QEMU and accepts no host shares. [Lima Rosetta documentation](https://lima-vm.io/docs/config/multi-arch/#rosetta-intel-containers-on-arm-vm-on-arm-host)
+
+Run `lirci doctor` before executing jobs. The Rosetta profile requires the exact read-only runtime mount and records the translator SHA-256 in the backend fingerprint. Use a fresh run when switching profiles.
+
 ## Resume an expected failure
 
 From the demo checkout with the dedicated VM running, use the commands below to trigger a synthetic failure and resume on the same commit.
