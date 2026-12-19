@@ -1,6 +1,6 @@
 import unittest
 
-from localci.model import Refused
+from localci.model import Refused, exact_plan_id
 from localci.workflow import parse
 
 
@@ -25,6 +25,26 @@ jobs:
     needs: tests
     steps:
       - run: echo all
+"""
+
+IMAGE = "docker.io/lab/test@sha256:" + "a" * 64
+SERVICES = f"""jobs:
+  tests:
+    runs-on: ubuntu-latest
+    container: {{image: "{IMAGE}"}}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ['1', '2']
+    services:
+      db:
+        image: "{IMAGE}"
+        platform: linux/amd64
+        env: {{FIXTURE: "case-${{{{ matrix.shard }}}}"}}
+        command: [server, --test]
+        ready: {{command: [check-ready], timeout-seconds: 10}}
+    steps:
+      - run: echo ok
 """
 
 
@@ -61,3 +81,34 @@ class WorkflowTests(unittest.TestCase):
             with self.subTest(case=n):
                 with self.assertRaises(Refused):
                     parse(data)
+
+    def test_service_configuration_binds_each_matrix_job_and_plan(self):
+        first, second = parse(SERVICES.encode()).jobs
+        self.assertEqual(first.container.platform, "linux/arm64")
+        self.assertEqual(first.services[0].image.platform, "linux/amd64")
+        self.assertEqual(first.services[0].ready, ("check-ready",))
+        self.assertEqual(second.services[0].env, {"FIXTURE": "case-2"})
+        original = exact_plan_id(parse(SERVICES.encode()))
+        for altered in (
+            SERVICES.replace("a" * 64, "b" * 64),
+            SERVICES.replace("linux/amd64", "linux/arm64"),
+            SERVICES.replace("timeout-seconds: 10", "timeout-seconds: 11"),
+            SERVICES.replace("--test", "--fixture"),
+        ):
+            self.assertNotEqual(original, exact_plan_id(parse(altered.encode())))
+        self.assertNotIn("container", parse(DEMO).document()["jobs"][0])
+
+    def test_service_contract_refuses_unpinned_or_shared_resources(self):
+        for invalid in (
+            SERVICES.replace(IMAGE, "postgres:16"),
+            SERVICES.replace(IMAGE, "postgres@" + IMAGE.split("@")[1]),
+            SERVICES.replace("linux/amd64", "darwin/arm64"),
+            SERVICES.replace("      db:", "      bad_alias:"),
+            SERVICES.replace("        ready:", '        ports: ["5432:5432"]\n        ready:'),
+            SERVICES.replace("        ready:", '        volumes: ["host:/db"]\n        ready:'),
+            SERVICES.replace("        ready:", "        privileged: true\n        ready:"),
+            SERVICES.replace("command: [check-ready]", "command: []"),
+            SERVICES.replace("timeout-seconds: 10", "timeout-seconds: true"),
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(Refused):
+                parse(invalid.encode())

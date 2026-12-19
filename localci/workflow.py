@@ -3,7 +3,7 @@ import re
 import yaml
 from yaml.nodes import MappingNode
 
-from .model import ENV, KEY, Job, Plan, Refused, Step
+from .model import ENV, KEY, OCI_PLATFORMS, Image, Job, Plan, Refused, Service, Step, pinned_image
 
 LIMIT = 128 * 1024
 MAX_JOBS = 32
@@ -97,6 +97,41 @@ def variants(value, where):
     return [("--" + item, {axis: item}) for item in vals]
 
 
+def image(value, where):
+    ref, platform = value.get("image"), value.get("platform", "linux/arm64")
+    if not pinned_image(ref) or platform not in OCI_PLATFORMS:
+        refuse(where + ": use an OCI digest reference and a supported Linux platform")
+    return Image(ref, platform)
+
+
+def argv(value, where):
+    if type(value) is not list or not 1 <= len(value) <= 16:
+        refuse(where + ": expected 1–16 command arguments")
+    args = tuple(scalar(arg, where, 1024) for arg in value)
+    if any("${{" in arg for arg in args):
+        refuse(where + ": command arguments are literal")
+    return args
+
+
+def services(values, matrix, where):
+    if type(values) is not dict or len(values) > 4:
+        refuse(where + ": expected a mapping of up to four services")
+    result = []
+    for name, value in values.items():
+        if not re.fullmatch(r"[a-z][a-z0-9-]{0,30}[a-z0-9]|[a-z]", name):
+            refuse(where + ": use lowercase DNS labels for aliases")
+        scoped = where + "." + name
+        value = keys(value, {"image", "platform", "env", "command", "ready"}, scoped)
+        ready = keys(value.get("ready"), {"command", "timeout-seconds"}, scoped + ".ready")
+        seconds = ready.get("timeout-seconds", 30)
+        if type(seconds) is not int or not 1 <= seconds <= 120:
+            refuse(scoped + ".ready.timeout-seconds must be an integer 1–120")
+        result.append(Service(name, image(value, scoped), env(value.get("env", {}), matrix, scoped + ".env"),
+                              argv(value["command"], scoped + ".command") if "command" in value else (),
+                              argv(ready.get("command"), scoped + ".ready.command"), seconds))
+    return tuple(result)
+
+
 def parse(data):
     if len(data) > LIMIT:
         refuse("workflow size")
@@ -127,11 +162,17 @@ def parse(data):
         if not KEY.fullmatch(jid) or "--" in jid:
             refuse("invalid job ID")
         value = keys(value, {"name", "runs-on", "needs", "timeout-minutes", "strategy",
-                             "steps", "env"}, jid)
+                             "steps", "env", "container", "services"}, jid)
         if "name" in value:
             scalar(value["name"], jid + ".name", 120)
         if value.get("runs-on") != "ubuntu-latest":
             refuse(jid + ".runs-on must be the literal ubuntu-latest")
+        container = None
+        if "container" in value:
+            container = image(keys(value["container"], {"image", "platform"}, jid + ".container"),
+                              jid + ".container")
+        if "services" in value and container is None:
+            refuse(jid + ".services requires a job container")
         required = value.get("needs", [])
         if type(required) is str:
             required = [required]
@@ -168,9 +209,10 @@ def parse(data):
             if all(step.run is None for step in expanded):
                 refuse(jid + ": no run steps")
             pieces[jid].append(Job(jid + suffix, (), minutes * 60, tuple(expanded),
-                                   {**common, **env(value.get("env", {}), matrix, jid + ".env")}))
+                                   {**common, **env(value.get("env", {}), matrix, jid + ".env")},
+                                   container, services(value.get("services", {}), matrix, jid + ".services")))
     jobs = tuple(Job(job.id, tuple(p.id for need in dependencies[jid] for p in pieces[need]),
-                     job.seconds, job.steps, job.env)
+                     job.seconds, job.steps, job.env, job.container, job.services)
                  for jid, group in pieces.items() for job in group)
     if len(jobs) > MAX_JOBS:
         refuse("expanded job count")

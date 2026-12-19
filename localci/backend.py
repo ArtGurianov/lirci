@@ -20,6 +20,7 @@ import yaml
 from .isolation import host_shares, resource_namespace
 from .model import Refused, canonical, digest
 from .receipt import LOG_LIMIT, load_unique, private_dir, read_at, write_atomic
+from .services import job_container
 from .workflow import Loader
 
 LIMA_HOME = ".local-ci-runner-lima"
@@ -113,7 +114,7 @@ def workload(job, attempt):
         command.append("env " + args)
     script = "set -euo pipefail\n" + "\n".join(command) + "\n"
     nonce = uuid.uuid4().hex
-    outer = (
+    outer = job_container(job, attempt, script, nonce) if job.container is not None else (
         "set -eu\n"
         "umask 077\n"
         "jobdir=$(mktemp -d /tmp/localci.XXXXXXXX)\n"
@@ -334,6 +335,10 @@ class Lima:
             if code or not delimiter or not re.fullmatch(rb"(0|[1-9][0-9]{0,2})\n", suffix):
                 raise Refused("BACKEND_RESULT_UNCONFIRMED")
             actual = int(suffix)
+            if job.container is not None and actual in {124, 125} and len(log) <= LOG_LIMIT:
+                reason = ("[local-ci infrastructure] service job timed out\n" if actual == 124 else
+                          "[local-ci infrastructure] service job infrastructure failure\n").encode()
+                return ("infra", 125, (reason + log)[:LOG_LIMIT], int((time.monotonic() - begin) * 1000))
             if actual >= 128 or actual in {124, 125} or len(log) > LOG_LIMIT:
                 raise Refused("BACKEND_TIMEOUT_OR_INVALID_RESULT")
             return ("pass" if actual == 0 else "fail", actual, log,

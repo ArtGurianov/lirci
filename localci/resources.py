@@ -8,16 +8,12 @@ import shlex
 
 import yaml
 
-from .model import HEX256, KEY, Refused, canonical, digest
+from .model import HEX256, KEY, OCI_PLATFORMS, Refused, canonical, digest, pinned_image
 from .policy import fields, matches, require
 from .workflow import Loader
 
 
-COMPONENT = r"[a-z0-9]+(?:[._-][a-z0-9]+)*"
-OCI_REF = re.compile(rf"{COMPONENT}(?:\.{COMPONENT})*(?::[0-9]{{1,5}})?"
-                     rf"(?:/{COMPONENT})+@sha256:[a-f0-9]{{64}}")
 DIGEST = re.compile(r"sha256:[a-f0-9]{64}")
-PLATFORMS = ("linux/arm64", "linux/amd64")
 DOCKER = "sudo -n env -i PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin docker --host unix:///run/docker.sock"
 
 
@@ -65,9 +61,7 @@ def load_config(path, profile):
         for name, row in records.items():
             preset = group == "toolchains"
             fields(row, "ref platform preset" if preset else "ref platform", reason)
-            require(matches(OCI_REF, row["ref"]) and len(row["ref"]) <= 255
-                    and ("." in row["ref"].split("/", 1)[0] or ":" in row["ref"].split("/", 1)[0])
-                    and row["platform"] in PLATFORMS, reason)
+            require(pinned_image(row["ref"]) and row["platform"] in OCI_PLATFORMS, reason)
             if preset:
                 require(row["preset"] == "playwright"
                         and row["ref"].startswith("mcr.microsoft.com/playwright@"), reason)
