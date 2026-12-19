@@ -66,6 +66,23 @@ python3 -m venv .venv
 python -m pip install .
 ```
 
+## Autocomplete for `lirci.yml`
+
+In VS Code, install the [Red Hat YAML extension](https://marketplace.visualstudio.com/items?itemName=redhat.vscode-yaml). Copy [`schemas/lirci.schema.json`](schemas/lirci.schema.json) into your project at that path. Add the comment below as the first line of your root `lirci.yml`. Editors using YAML Language Server resolve this relative path from the YAML file.
+
+```yaml
+# yaml-language-server: $schema=./schemas/lirci.schema.json
+schema: 1
+adapter: scripts/ci-local/lirci.json
+profiles:
+  default:
+    parallel: 2
+```
+
+The schema suggests manifest keys and values such as `parallel: 1`, `2`, or `4`. For example, `parallel: 3` and an adapter path outside `scripts/ci-local/` are rejected. Keep the schema reference in the comment.
+
+Run `lirci config validate` before committing. The CLI also checks the YAML itself, including duplicate keys, aliases, and the 64 KiB size limit. Write integer values without a decimal point, since JSON Schema treats `2.0` as an integer while LIRCI rejects that YAML value.
+
 ## Reference
 
 - [Supported workflow syntax](docs/GRAMMAR.md)

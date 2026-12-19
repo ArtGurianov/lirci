@@ -1,0 +1,72 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "LIRCI project manifest",
+  "description": "Diagnostic launch settings for lirci.yml, schema version 1.",
+  "type": "object",
+  "required": ["schema", "adapter"],
+  "additionalProperties": false,
+  "properties": {
+    "schema": {
+      "description": "Project manifest format version.",
+      "type": "integer",
+      "const": 1
+    },
+    "adapter": {
+      "description": "Path to the workflow adapter JSON in the reviewed launcher.",
+      "type": "string",
+      "pattern": "^scripts/ci-local/[A-Za-z0-9._-]{1,100}\\.json(?![\\s\\S])",
+      "examples": ["scripts/ci-local/lirci.json"]
+    },
+    "resources": {
+      "description": "Resource selection to pass to an explicit cache warm or status command.",
+      "type": "object",
+      "required": ["file", "profile"],
+      "additionalProperties": false,
+      "properties": {
+        "file": {
+          "description": "Repository-relative path to the resource YAML file.",
+          "type": "string",
+          "maxLength": 255,
+          "pattern": "^(?:[A-Za-z0-9._-]+/)*[A-Za-z0-9._-]*\\.ya?ml(?![\\s\\S])",
+          "not": {
+            "pattern": "(^|/)(\\.|\\.\\.|\\.git)(/|$)"
+          },
+          "examples": ["lirci.resources.yml"]
+        },
+        "profile": {
+          "description": "Profile in the resource YAML file.",
+          "allOf": [{ "$ref": "#/definitions/profileName" }],
+          "examples": ["default"]
+        }
+      }
+    },
+    "profiles": {
+      "description": "Optional execution profiles. LIRCI selects default when it is present and --profile is omitted.",
+      "type": "object",
+      "maxProperties": 32,
+      "propertyNames": { "$ref": "#/definitions/profileName" },
+      "properties": {
+        "default": { "$ref": "#/definitions/executionProfile" }
+      },
+      "additionalProperties": { "$ref": "#/definitions/executionProfile" }
+    }
+  },
+  "definitions": {
+    "profileName": {
+      "type": "string",
+      "pattern": "^[A-Za-z_][A-Za-z0-9_-]{0,47}(?![\\s\\S])"
+    },
+    "executionProfile": {
+      "type": "object",
+      "required": ["parallel"],
+      "additionalProperties": false,
+      "properties": {
+        "parallel": {
+          "description": "Number of scheduling slots for this execution profile.",
+          "type": "integer",
+          "enum": [1, 2, 4]
+        }
+      }
+    }
+  }
+}
