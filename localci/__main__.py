@@ -8,7 +8,7 @@ import uuid
 
 from . import __version__
 from . import attestation
-from . import publisher, resources
+from . import compat_cli, publisher, resources
 from .backend import Lima, workload
 from .model import Refused, digest, exact_plan_id
 from .receipt import export_verified, verify
@@ -24,6 +24,7 @@ def arguments(argv, prog):
     doctor = group.add_parser("doctor", help="probe the dedicated Lima VM; does not execute workflow jobs")
     doctor.add_argument("--json", action="store_true")
     attestation.add_arguments(group.add_parser("attest", help="evaluate an offline execution policy"))
+    compat_cli.add_arguments(group.add_parser("compat", help="run a reviewed project workflow subset"))
     resources.add_arguments(group.add_parser("cache", help="warm or inspect pinned guest images"))
     publisher.add_arguments(group.add_parser("publish-check", help="publish an advisory GitHub check"))
     for action in ("plan", "run", "resume", "inspect"):
@@ -53,6 +54,10 @@ def emit(value):
 def main(argv=None, backend_factory=Lima, *, prog=None):
     args = arguments(argv, prog or "python -m localci")
     try:
+        if args.action == "compat":
+            result, code = compat_cli.dispatch(args, backend_factory)
+            emit(result)
+            return code
         if args.action == "attest":
             decision, code = attestation.dispatch(args, backend_factory)
             emit(decision)

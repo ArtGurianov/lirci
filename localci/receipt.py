@@ -115,7 +115,7 @@ def validate_identity(identity, expected=None):
         require(all(identity.get(key) == value for key, value in expected.items()), "IDENTITY_MISMATCH")
 
 
-def verify(directory, plan, identity=None, allow_partial=False):
+def verify(directory, plan, identity=None, allow_partial=False, *, case_driver=None):
     """Validate metadata and load only expected, fixed-name bounded regular log files."""
     try:
         with private_dir(directory) as fd:
@@ -130,23 +130,29 @@ def verify(directory, plan, identity=None, allow_partial=False):
             jobs = {job.id: job for job in plan.jobs}
             require(len(data["results"]) <= len(jobs), "RESULT_COUNT")
             rows, logs = {}, {}
+            fields = {"job", "status", "code", "elapsed_ms", "log", "reused_from"}
+            statuses = {"pass", "fail", "blocked", "infra"}
+            idle = {"blocked"}
+            if case_driver is not None:
+                fields.add("details")
+                statuses.add("skipped")
+                idle.add("skipped")
             for row in data["results"]:
-                require(type(row) is dict and row.keys() ==
-                        {"job", "status", "code", "elapsed_ms", "log", "reused_from"}, "ROW_SHAPE")
+                require(type(row) is dict and row.keys() == fields, "ROW_SHAPE")
                 jid, status = row["job"], row["status"]
                 require(type(jid) is str and jid in jobs and jid not in rows, "UNKNOWN_OR_DUPLICATE_JOB")
-                require(type(status) is str and status in {"pass", "fail", "blocked", "infra"},
-                        "STATUS")
-                require(type(row["elapsed_ms"]) is int and 0 <= row["elapsed_ms"] <= 4_000_000,
+                require(type(status) is str and status in statuses, "STATUS")
+                limit = 22_000_000 if case_driver is not None else 4_000_000
+                require(type(row["elapsed_ms"]) is int and 0 <= row["elapsed_ms"] <= limit,
                         "ELAPSED")
                 reused = row["reused_from"]
                 require(reused is None or (type(reused) is str and ATTEMPT.fullmatch(reused)
                         and status == "pass" and reused != data["attempt"]), "REUSE_ORIGIN")
                 code = row["code"]
-                require((status == "blocked" and code is None and row["log"] is None
-                         and row["elapsed_ms"] == 0) or (status != "blocked" and type(code) is int
+                require((status in idle and code is None and row["log"] is None
+                         and row["elapsed_ms"] == 0) or (status not in idle and type(code) is int
                          and 0 <= code <= 255 and (code == 0) == (status == "pass")), "EXIT_CODE")
-                if status != "blocked":
+                if status not in idle:
                     meta = row["log"]
                     require(type(meta) is dict and meta.keys() == {"size", "sha256"}
                             and type(meta["size"]) is int and 0 <= meta["size"] <= LOG_LIMIT
@@ -156,13 +162,17 @@ def verify(directory, plan, identity=None, allow_partial=False):
                     require(len(raw) == meta["size"] and digest(raw) == meta["sha256"], "LOG_CHANGED")
                     logs[jid] = raw
                 rows[jid] = row
-            for jid, row in rows.items():
-                states = [rows.get(dep, {}).get("status") for dep in jobs[jid].needs]
-                require(None not in states and ((row["status"] == "blocked") ==
-                        any(s != "pass" for s in states)), "DEPENDENCY_INCONSISTENT")
+            extra = set()
+            if case_driver is None:
+                for jid, row in rows.items():
+                    states = [rows.get(dep, {}).get("status") for dep in jobs[jid].needs]
+                    require(None not in states and ((row["status"] == "blocked") ==
+                            any(s != "pass" for s in states)), "DEPENDENCY_INCONSISTENT")
+            else:
+                extra = case_driver.validate(fd, rows)
             if data["complete"]:
                 require(rows.keys() == jobs.keys(), "INCOMPLETE")
-                require(set(os.listdir(fd)) == {"results.json"} | {log_name(jid) for jid in logs},
+                require(set(os.listdir(fd)) == {"results.json"} | {log_name(jid) for jid in logs} | extra,
                         "UNEXPECTED_FILE")
             else:
                 require(allow_partial, "INCOMPLETE")
