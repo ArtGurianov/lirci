@@ -27,6 +27,8 @@ limactl start --name=local-ci-v01 --tty=false "$LIMA_HOME/local-ci-v01.yaml"
 
 Return to [run the workflow and inspect the receipt](../README.md#run-the-workflow-and-inspect-the-receipt). If `lirci doctor` refuses the VM, check the dedicated profile and provisioning before running any jobs. On an existing dedicated instance, apply `networkOpts.hostLoopback: false` while the VM is stopped, then restart it and check that `lirci doctor --json` reports `"host_loopback": false`. Use a fresh run after changing the VM profile.
 
+To keep multiple projects in separate VMs, use a distinct private directory per project. Set `LIMA_HOME` to that directory when provisioning its `local-ci-v01` instance with Lima. Pass the same absolute path to LIRCI before the subcommand, for example `lirci --lima-home "$dedicated_lima_dir" doctor --json`. Keep using that path for runs and resume. Each directory has its own lock, runtime recovery state, and guest Docker daemon.
+
 ## Use the Rosetta profile for AMD64 jobs
 
 On Apple Silicon with Rosetta installed, use `vm/lima-rosetta.yaml.in` in the same setup procedure for a dedicated instance. Keep the verified Ubuntu image path and digest. The template opts in to Apple's VZ translation runtime, mounts it read-only at `/mnt/lima-rosetta`, and registers its AMD64 interpreter in the guest. The standard template uses QEMU and accepts no host shares. [Lima Rosetta documentation](https://lima-vm.io/docs/config/multi-arch/#rosetta-intel-containers-on-arm-vm-on-arm-host)

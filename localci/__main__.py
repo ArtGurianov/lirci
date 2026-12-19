@@ -1,4 +1,5 @@
 from argparse import ArgumentParser
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -20,6 +21,7 @@ from .workflow import parse
 def arguments(argv, prog):
     cli = ArgumentParser(prog=prog, description="Private diagnostic CI, trusted code only")
     cli.add_argument("--version", action="version", version=__version__)
+    cli.add_argument("--lima-home", type=Path, help="absolute path to a separate dedicated Lima directory")
     group = cli.add_subparsers(dest="action", required=True)
     doctor = group.add_parser("doctor", help="probe the dedicated Lima VM; does not execute workflow jobs")
     doctor.add_argument("--json", action="store_true")
@@ -54,6 +56,8 @@ def emit(value):
 
 def main(argv=None, backend_factory=Lima, *, prog=None):
     args = arguments(argv, prog or "python -m localci")
+    if args.lima_home is not None:
+        backend_factory = partial(backend_factory, home=args.lima_home)
     try:
         if args.action == "compat":
             result, code = compat_cli.dispatch(args, backend_factory)

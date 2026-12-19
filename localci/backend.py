@@ -203,13 +203,15 @@ def check_probe(raw, *, rosetta=False):
 
 
 class Lima:
-    def __init__(self):
+    def __init__(self, *, home=None):
         if platform.system() != "Darwin" or platform.machine() != "arm64":
             raise Refused("BACKEND_UNAVAILABLE: use native Apple Silicon macOS")
+        if home is not None and not home.is_absolute():
+            raise Refused("LIMA_HOME_PATH: supply an absolute dedicated Lima directory")
         self.command = shutil.which("limactl")
         if not self.command:
             raise Refused("BACKEND_UNAVAILABLE: limactl not found")
-        self.home = Path.home() / LIMA_HOME
+        self.home = Path.home() / LIMA_HOME if home is None else home
         self.dirty = self.home / "interrupted"
         self.env = {"HOME": str(Path.home()), "LIMA_HOME": str(self.home),
                     "PATH": os.environ.get("PATH", PATH), "LC_ALL": "C"}

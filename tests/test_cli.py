@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import Mock
 
 from localci.__main__ import main
 from test_workflow import DEMO
@@ -90,6 +91,17 @@ class CliTests(unittest.TestCase):
         plan = json.loads(result.stdout)
         self.assertEqual(plan["identity_without_runtime"]["sha"], self.sha)
         self.assertEqual(plan["jobs"][-1]["needs"], ["tests--1", "tests--2"])
+
+    def test_selects_an_explicit_dedicated_lima_directory(self):
+        private_lima = self.root / "separate-lima"
+        backend = Mock(fingerprint="d" * 64)
+        backend.verify.return_value = {"instance": "local-ci-v01"}
+        factory = Mock(return_value=backend)
+        with redirect_stdout(io.StringIO()):
+            code = main(["--lima-home", str(private_lima), "doctor"], backend_factory=factory)
+        self.assertEqual(code, 0)
+        factory.assert_called_once_with(home=private_lima)
+        backend.verify.assert_called_once()
 
     def test_failed_job_then_resume_and_offline_inspect(self):
         first = self.root / "first"
