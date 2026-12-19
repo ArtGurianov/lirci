@@ -61,3 +61,5 @@ Generate `lirci compat plan` with the candidate head and base, the policy launch
 List job IDs that must pass in `required_jobs`. A conditional skip is allowed for other jobs when the verified dependency results authorize it. A failure or blocked job always prevents eligibility. A job is eligible for reuse only when both the adapter and the policy allow it and its dependencies are reused from the same authorized parent.
 
 Use the existing `lirci attest run`, `lirci attest resume`, `lirci attest evidence`, and `lirci attest verify` commands. Each run or resume obtains a new authorization. The private controller ledger seals job details and artifact bytes with the evidence. The policy byte limit covers these bytes as well as logs and receipt metadata. A diagnostic `compat` receipt cannot be used as an attested parent.
+
+The adapter's `reuse` list is empty by default. Add each job approved for reuse explicitly. If a job exceeds the 4 MiB log limit, LIRCI marks it as an infrastructure failure and stops the run.
