@@ -69,6 +69,7 @@ python -m pip install .
 ## Reference
 
 - [Supported workflow syntax](docs/GRAMMAR.md)
+- [Preload pinned images and Playwright](docs/RESOURCE-CACHE.md)
 - [Attested resume and sealed job provenance](docs/ATTESTED-RESUME.md)
 - [VM trust model and interrupted-run recovery](docs/TRUST.md)
 - [Offline fresh-run policy](docs/OFFLINE-ATTESTATION.md)

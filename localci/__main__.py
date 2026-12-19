@@ -8,7 +8,7 @@ import uuid
 
 from . import __version__
 from . import attestation
-from . import publisher
+from . import publisher, resources
 from .backend import Lima, workload
 from .model import Refused, digest, exact_plan_id
 from .receipt import export_verified, verify
@@ -24,6 +24,7 @@ def arguments(argv, prog):
     doctor = group.add_parser("doctor", help="probe the dedicated Lima VM; does not execute workflow jobs")
     doctor.add_argument("--json", action="store_true")
     attestation.add_arguments(group.add_parser("attest", help="evaluate an offline execution policy"))
+    resources.add_arguments(group.add_parser("cache", help="warm or inspect pinned guest images"))
     publisher.add_arguments(group.add_parser("publish-check", help="publish an advisory GitHub check"))
     for action in ("plan", "run", "resume", "inspect"):
         sub = group.add_parser(action)
@@ -58,6 +59,9 @@ def main(argv=None, backend_factory=Lima, *, prog=None):
             return code
         if args.action == "publish-check":
             emit(publisher.dispatch(args))
+            return 0
+        if args.action == "cache":
+            emit(resources.dispatch(args, backend_factory))
             return 0
         if args.action == "doctor":
             runtime = backend_factory()
