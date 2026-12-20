@@ -6,7 +6,7 @@ Run a supported GitHub Actions workflow against an exact local Git commit on App
 
 The runner is for trusted commits and diagnostic use. Workflows can control the guest Docker daemon, so review the full commit and its dependencies before using --trusted-code. The workflow parser refuses unsupported syntax.
 
-Run and resume locally without a hosting account. Use [reviewed project workflows](docs/COMPAT-WORKFLOWS.md) for conditional jobs, job outputs and artifacts. [Attested resume](docs/ATTESTED-RESUME.md) lets a trusted operator reuse sealed job evidence under an explicit policy. LIRCI verifies the selected receipt chain before issuing a decision.
+Run and resume locally without a hosting account. Use [reviewed project workflows](docs/COMPAT-WORKFLOWS.md) for conditional jobs, job outputs and artifacts. [Attested resume](docs/ATTESTED-RESUME.md) lets a trusted operator reuse sealed job evidence under an explicit policy, with read-only `lirci attest preflight` checks before execution. LIRCI verifies the selected receipt chain before issuing a decision. AI coding agents can connect via the stdlib [MCP server](docs/MCP.md) (`lirci mcp`) to plan selective subgraphs, inspect receipts, read bounded failure logs, and run or resume diagnostic workflows behind an explicit two-key gate.
 
 [Advisory publication](docs/ADVISORY-PUBLISH.md) supports GitHub Checks, GitLab.com external commit statuses, and Bitbucket Cloud build statuses. The publisher checks the current head and base before delivery. GitLab.com and Bitbucket Cloud support private same-repository requests. Required merge-gate enforcement remains experimental. See the [trust model](docs/TRUST.md) for what the receipts establish.
 
@@ -89,6 +89,7 @@ Run `lirci config validate` before committing. The CLI also checks the YAML itse
 - [Reviewed workflow adapters, optional project profiles, and sealed compatibility evidence](docs/COMPAT-WORKFLOWS.md)
 - [Preload pinned images and Playwright](docs/RESOURCE-CACHE.md)
 - [Attested resume and sealed job provenance](docs/ATTESTED-RESUME.md)
+- [MCP server for AI coding agents](docs/MCP.md)
 - [VM trust model and interrupted-run recovery](docs/TRUST.md)
 - [Offline fresh-run policy](docs/OFFLINE-ATTESTATION.md)
 - [Advisory publisher setup](docs/ADVISORY-PUBLISH.md)

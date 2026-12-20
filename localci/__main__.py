@@ -9,7 +9,7 @@ import uuid
 
 from . import __version__
 from . import attestation
-from . import compat_cli, project_config, publisher, resources
+from . import compat_cli, mcp_server, onboarding, project_config, publisher, resources
 from .backend import Lima, workload
 from .model import Refused, digest, exact_plan_id
 from .receipt import export_verified, verify
@@ -30,6 +30,8 @@ def arguments(argv, prog):
     project_config.add_arguments(group.add_parser("config", help="validate or resolve a project manifest"))
     resources.add_arguments(group.add_parser("cache", help="warm or inspect pinned guest images"))
     publisher.add_arguments(group.add_parser("publish-check", help="publish an advisory GitHub check"))
+    onboarding.add_arguments(group.add_parser("vm", help="inspect or initialize a hardened dedicated Lima VM"))
+    mcp_server.add_arguments(group.add_parser("mcp", help="run a stdio JSON-RPC MCP server for AI coding agents"))
     for action in ("plan", "run", "resume", "inspect"):
         sub = group.add_parser(action)
         sub.add_argument("--repo", type=Path, default=Path("."))
@@ -76,6 +78,12 @@ def main(argv=None, backend_factory=Lima, *, prog=None):
         if args.action == "cache":
             emit(resources.dispatch(args, backend_factory))
             return 0
+        if args.action == "vm":
+            result, code = onboarding.dispatch(args)
+            emit(result)
+            return code
+        if args.action == "mcp":
+            return mcp_server.dispatch(args, backend_factory)
         if args.action == "doctor":
             runtime = backend_factory()
             value = runtime.verify()

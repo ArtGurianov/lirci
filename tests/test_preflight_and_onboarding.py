@@ -1,0 +1,305 @@
+"""Tests for doctor amd64_binfmt, read-only attest preflight, and vm onboarding."""
+from contextlib import closing
+import io
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from localci import attestation, onboarding
+from localci.__main__ import main
+from localci.backend import Lima
+from localci.model import Refused, digest
+from test_backend import probe
+from test_sealed_compat import Runtime, WORKFLOW
+from test_sealed_evidence import Backend
+
+
+ADAPTER = {
+    "schema": 1,
+    "workflow": "workflow.yml",
+    "tools": {},
+    "worker_image": "sha256:" + "a" * 64,
+    "service_images": {},
+    "resource_label": "test-ci",
+    "repository": "test/source",
+    "guest_docker": False,
+    "cache": "",
+    "reuse": ["producer"],
+}
+
+MANIFEST = """schema: 1
+adapter: scripts/ci-local/lirci.json
+profiles:
+  default:
+    parallel: 2
+"""
+
+
+def git(repo, *args):
+    cmd = ["git", "-C", str(repo)]
+    if args and args[0] == "commit":
+        cmd += ["-c", "user.name=CI Test", "-c", "user.email=ci@example.invalid"]
+    return subprocess.check_output(cmd + list(args), text=True).strip()
+
+
+class DoctorBinfmtAndOnboardingTests(unittest.TestCase):
+    def test_doctor_reports_amd64_binfmt_and_clear_rosetta_refusal(self):
+        rosetta_yaml = Path("vm/lima-rosetta.yaml.in").read_text().replace("@IMAGE_SHA256@", "d" * 64)
+        rosetta_yaml = rosetta_yaml.replace("@IMMUTABLE_IMAGE_PATH@", "releases/noble/file.img")
+        self.assertIn("/etc/binfmt.d/rosetta.conf", rosetta_yaml)
+        self.assertIn("/etc/fstab", rosetta_yaml)
+        mount = "/dev/root / ext4 rw 0 0\nvz-rosetta /mnt/lima-rosetta virtiofs ro,relatime 0 0\n"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            instance = root / ".local-ci-runner-lima/local-ci-v01"
+            instance.mkdir(parents=True, mode=0o700)
+            instance.parent.chmod(0o700)
+            (instance / "lima.yaml").write_text(rosetta_yaml)
+            with (patch("localci.backend.Path.home", return_value=root),
+                  patch("localci.backend.platform.system", return_value="Darwin"),
+                  patch("localci.backend.platform.machine", return_value="arm64"),
+                  patch("localci.backend.shutil.which", return_value="/test/limactl"),
+                  patch("localci.backend.bounded", return_value=(0, b"limactl version 2.3.1\n"))):
+                backend = Lima()
+                with patch.object(Lima, "execute", return_value=(41, b"LOCALCI_ROSETTA_BINFMT_DISABLED\n")):
+                    with self.assertRaisesRegex(Refused, "LIMA_ROSETTA_BINFMT_DISABLED"):
+                        backend.verify()
+                with patch.object(Lima, "execute", return_value=(0, probe(mount, translator="a" * 64))):
+                    info = backend.verify()
+                    self.assertEqual(info["amd64_binfmt"], "rosetta")
+                    self.assertIs(info["host_loopback"], False)
+
+    def test_vm_init_parses_ubuntu_sums_validates_and_writes_private_config(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            sums = root / "SHA256SUMS"
+            sha = "e" * 64
+            sums.write_text(
+                f"{'f' * 64} *ubuntu-24.04-server-cloudimg-amd64.img\n"
+                f"{sha} *ubuntu-24.04-server-cloudimg-arm64.img\n"
+            )
+            home = root / "private-lima"
+            buf = io.StringIO()
+            with patch("sys.stdout", buf):
+                code = main([
+                    "--lima-home", str(home), "vm", "init",
+                    "--profile", "rosetta",
+                    "--from-ubuntu-sums", str(sums),
+                    "--release-dir", "releases/noble/release-20260401",
+                    "--cpus", "6", "--memory", "12GiB", "--disk", "60GiB",
+                    "--dry-run",
+                ])
+            self.assertEqual(code, 0)
+            dry = json.loads(buf.getvalue())
+            self.assertTrue(dry["dry_run"])
+            self.assertEqual(dry["image_sha256"], sha)
+            self.assertIn("cpus: 6\n", dry["config_yaml"])
+            self.assertFalse(home.exists())
+
+            buf = io.StringIO()
+            with patch("sys.stdout", buf):
+                code = main([
+                    "--lima-home", str(home), "vm", "init",
+                    "--profile", "standard",
+                    "--from-ubuntu-sums", str(sums),
+                    "--release-dir", "releases/noble/release-20260401",
+                ])
+            self.assertEqual(code, 0)
+            created = json.loads(buf.getvalue())
+            self.assertFalse(created["started"])
+            self.assertEqual(home.stat().st_mode & 0o777, 0o700)
+            cfg = Path(created["config_file"])
+            self.assertEqual(cfg.stat().st_mode & 0o777, 0o600)
+
+            # Second init on the same directory must refuse cleanly.
+            err = io.StringIO()
+            with patch("sys.stderr", err):
+                code = main([
+                    "--lima-home", str(home), "vm", "init",
+                    "--from-ubuntu-sums", str(sums),
+                    "--release-dir", "releases/noble/release-20260401",
+                ])
+            self.assertEqual(code, 2)
+            self.assertIn("VM_HOME_EXISTS", err.getvalue())
+
+            # Status reports interrupted marker when present.
+            (home / "interrupted").write_text("dirty\n")
+            status = onboarding.vm_status(home)
+            self.assertTrue(status["interrupted_marker"])
+            self.assertIn("interrupted", status["next_step"])
+
+
+class AttestPreflightTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        git(self.repo, "init", "-q", "-b", "main")
+        (self.repo / "scripts/ci-local").mkdir(parents=True)
+        (self.repo / "workflow.yml").write_bytes(WORKFLOW)
+        (self.repo / "scripts/ci-local/lirci.json").write_text(json.dumps(ADAPTER))
+        (self.repo / "lirci.yml").write_text(MANIFEST)
+        git(self.repo, "add", ".")
+        git(self.repo, "commit", "-q", "-m", "initial")
+        self.base = git(self.repo, "rev-parse", "HEAD")
+        (self.repo / "app.txt").write_text("v2\n")
+        git(self.repo, "add", "app.txt")
+        git(self.repo, "commit", "-q", "-m", "change")
+        self.head = git(self.repo, "rev-parse", "HEAD")
+        self.control = self.root / "control"
+        self.control.mkdir(mode=0o700)
+        self.state = self.control / "state"
+        self.state.mkdir(mode=0o700)
+        self.vm_home = self.root / "vm-home"
+        self.vm_home.mkdir(mode=0o700)
+
+    def _plan(self):
+        buf = io.StringIO()
+        with patch("sys.stdout", buf):
+            code = main([
+                "compat", "plan", "--repo", str(self.repo),
+                "--head", self.head, "--base", self.base,
+                "--launcher", self.head, "--adapter", "scripts/ci-local/lirci.json",
+            ])
+        self.assertEqual(code, 0)
+        return json.loads(buf.getvalue())
+
+    def _write_inputs(self, *, reuse_inputs, backend_sha="b" * 64):
+        plan = self._plan()
+        ident = plan["identity_without_runtime"]
+        wf_sha = digest((self.repo / "workflow.yml").read_bytes())
+        policy = {
+            "schema": 2,
+            "repository": {"provider": "github", "id": 123, "target_branch": "main"},
+            "compat": {"launcher": self.head, "adapter": "scripts/ci-local/lirci.json"},
+            "workflow": {"path": "workflow.yml", "sha256": wf_sha, "plan_sha256": ident["plan_sha256"]},
+            "execution": {"runner_sha256": ident["runner_sha256"], "backend_sha256": backend_sha},
+            "required_jobs": ["producer", "consumer"],
+            "protected_paths": {"workflow.yml": wf_sha},
+            "max_age_seconds": 3600,
+            "resume": {"max_depth": 3, "max_bytes": 16_000_000, "max_job_age_seconds": 3600, "inputs": reuse_inputs},
+        }
+        candidate = {
+            "schema": 1,
+            "repository_id": 123,
+            "target_branch": "main",
+            "pull_request": 7,
+            "head_sha": self.head,
+            "base_sha": self.base,
+            "observed_at": 1_800_000_000,
+        }
+        policy_path = self.control / "policy.json"
+        candidate_path = self.control / "candidate.json"
+        policy_path.write_text(json.dumps(policy))
+        candidate_path.write_text(json.dumps(candidate))
+        policy_path.chmod(0o600)
+        candidate_path.chmod(0o600)
+        return policy_path, candidate_path
+
+    def test_preflight_warns_on_empty_resume_inputs_and_inspects_parent_readonly(self):
+        vm_home = self.vm_home
+
+        class FakeBackend(Backend):
+            home = vm_home
+            runtime_generation = "gen-1"
+
+            def __init__(self):
+                super().__init__()
+                self.fingerprint = "b" * 64
+
+            def verify(self):
+                return {"host_loopback": False, "amd64_binfmt": "rosetta", "runtime": {}}
+
+        # 1. Empty resume.inputs triggers warning while adapter allows producer.
+        policy_path, candidate_path = self._write_inputs(reuse_inputs={})
+        buf = io.StringIO()
+        with patch("sys.stdout", buf), patch("localci.attestation.time", return_value=1_800_000_010):
+            code = main([
+                "attest", "preflight", "--repo", str(self.repo),
+                "--policy", str(policy_path), "--candidate", str(candidate_path),
+                "--state", str(self.state),
+            ], backend_factory=FakeBackend)
+        self.assertEqual(code, 0)
+        report = json.loads(buf.getvalue())
+        self.assertTrue(report["ready"])
+        self.assertEqual(report["reuse"]["adapter_reusable_jobs"], ["producer"])
+        self.assertEqual(report["reuse"]["unconfigured_adapter_jobs"], ["producer"])
+        self.assertTrue(any("EMPTY_RESUME_INPUTS" in w for w in report["warnings"]))
+        # Preflight must never create the SQLite ledger!
+        self.assertFalse((self.state / "intents.sqlite3").exists())
+
+        # 2. Seal a failed attempt with producer allowed for reuse, then verify preflight --parent.
+        policy_path, candidate_path = self._write_inputs(reuse_inputs={"producer": ["workflow.yml"]})
+
+        class FailingConsumerRuntime(Runtime):
+            def run_case(self, spec, attempt, blobs, inputs):
+                if spec["node"]["id"] == "consumer":
+                    return (
+                        "fail", 1, b"boom\n", 10,
+                        {"job": "consumer", "status": "fail", "steps": [{"step": "run", "status": "fail"}],
+                         "outputs": {}, "artifacts": {}},
+                    )
+                return super().run_case(spec, attempt, blobs, inputs)
+
+        buf = io.StringIO()
+        with (patch("sys.stdout", buf),
+              patch("localci.attestation.Runtime", FailingConsumerRuntime),
+              patch("localci.attestation.time", return_value=1_800_000_010)):
+            run_code = main([
+                "attest", "run", "--repo", str(self.repo),
+                "--policy", str(policy_path), "--candidate", str(candidate_path),
+                "--state", str(self.state), "--trusted-code",
+            ], backend_factory=FakeBackend)
+        self.assertEqual(run_code, 1)
+        parent_sha = json.loads(buf.getvalue())["receipt_sha256"]
+
+        # Record row count in intents_v1 before preflight to guarantee zero writes.
+        with closing(sqlite3.connect(self.state / "intents.sqlite3")) as db:
+            before_count = db.execute("SELECT COUNT(*) FROM intents_v1").fetchone()[0]
+
+        (self.vm_home / "resume-generation.json").write_text(json.dumps({
+            "id": "gen-1", "closed": False, "runtime": "b" * 64, "disk": [1, 2, 3], "boot": "boot-1"
+        }))
+        buf = io.StringIO()
+        with patch("sys.stdout", buf), patch("localci.attestation.time", return_value=1_800_000_050):
+            pf_code = main([
+                "attest", "preflight", "--repo", str(self.repo),
+                "--policy", str(policy_path), "--candidate", str(candidate_path),
+                "--state", str(self.state), "--parent", parent_sha,
+            ], backend_factory=FakeBackend)
+        self.assertEqual(pf_code, 0)
+        pf = json.loads(buf.getvalue())
+        self.assertTrue(pf["ready"])
+        self.assertEqual(pf["parent"]["status"], "compatible")
+        self.assertEqual(pf["parent"]["reusable_jobs"], ["producer"])
+        self.assertEqual(pf["parent"]["execute_jobs"], ["optional", "consumer"])
+        self.assertEqual(pf["vm"]["amd64_binfmt"], "rosetta")
+
+        with closing(sqlite3.connect(self.state / "intents.sqlite3")) as db:
+            after_count = db.execute("SELECT COUNT(*) FROM intents_v1").fetchone()[0]
+        self.assertEqual(before_count, after_count)
+
+        # 3. Mismatched backend fingerprint blocks preflight with exit 1.
+        bad_policy, _ = self._write_inputs(reuse_inputs={"producer": ["workflow.yml"]}, backend_sha="c" * 64)
+        buf = io.StringIO()
+        with patch("sys.stdout", buf), patch("localci.attestation.time", return_value=1_800_000_050):
+            bad_code = main([
+                "attest", "preflight", "--repo", str(self.repo),
+                "--policy", str(bad_policy), "--candidate", str(candidate_path),
+                "--state", str(self.state),
+            ], backend_factory=FakeBackend)
+        self.assertEqual(bad_code, 1)
+        bad_pf = json.loads(buf.getvalue())
+        self.assertFalse(bad_pf["ready"])
+        self.assertIn("POLICY_BACKEND_MISMATCH", bad_pf["blockers"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -6,7 +6,30 @@ Start from the demo checkout in the [README quickstart](../README.md#run-the-syn
 
 Choose a versioned Ubuntu 24.04 ARM64 cloud image under releases/noble. Obtain its SHA256SUMS and detached signature from the same directory. Check the Ubuntu Cloud Image Builder signing key against Canonical's documentation and verify the signature before copying the image digest into the VM template. [Canonical image verification](https://ubuntu.com/docs/public-images/public-images-how-to/verify-image-checksum/)
 
-Use the versioned relative image path and exact 64-character SHA-256 from the signed manifest. Lima checks the image against this digest during download. The following example uses shell variables you fill after verification.
+Use the versioned relative image path and exact 64-character SHA-256 from the signed manifest. Lima checks the image against this digest during download.
+
+### Guided setup with `lirci vm init`
+
+After verifying Canonical's `SHA256SUMS` and `SHA256SUMS.gpg`, let `lirci vm init` extract the ARM64 image digest, render and validate the template against LIRCI's strict VM profile checks, create `~/.local-ci-runner-lima` (`0700`), write `local-ci-v01.yaml` (`0600`), and optionally start the VM:
+
+```sh
+lirci vm init \
+  --profile rosetta \
+  --from-ubuntu-sums /path/to/verified/SHA256SUMS \
+  --release-dir releases/noble/release-YYYYMMDD \
+  --start
+```
+
+Use `--profile standard` instead of `rosetta` for QEMU-only emulation, or pass `--image-path` and `--image-sha256` directly instead of `--from-ubuntu-sums`. Add `--dry-run` to preview and validate the rendered YAML without writing files. Check VM configuration and readiness at any time with:
+
+```sh
+lirci vm status
+lirci doctor --json
+```
+
+### Manual template setup
+
+If you prefer rendering the template manually, fill `image_path` and `image_sha256` after GPG verification:
 
 ```sh
 (
@@ -25,15 +48,15 @@ limactl start --name=local-ci-v01 --tty=false "$LIMA_HOME/local-ci-v01.yaml"
 )
 ```
 
-Return to [run the workflow and inspect the receipt](../README.md#run-the-workflow-and-inspect-the-receipt). If `lirci doctor` refuses the VM, check the dedicated profile and provisioning before running any jobs. On an existing dedicated instance, apply `networkOpts.hostLoopback: false` while the VM is stopped, then restart it and check that `lirci doctor --json` reports `"host_loopback": false`. Use a fresh run after changing the VM profile.
+Return to [run the workflow and inspect the receipt](../README.md#run-the-workflow-and-inspect-the-receipt). If `lirci doctor` refuses the VM, check the dedicated profile and provisioning before running any jobs. On an existing dedicated instance, apply `networkOpts.hostLoopback: false` while the VM is stopped, then restart it and check that `lirci doctor --json` reports `"host_loopback": false` and `"amd64_binfmt": "rosetta"` (or `"qemu"` for the standard profile). Use a fresh run after changing the VM profile.
 
-To keep multiple projects in separate VMs, use a distinct private directory per project. Set `LIMA_HOME` to that directory when provisioning its `local-ci-v01` instance with Lima. Pass the same absolute path to LIRCI before the subcommand, for example `lirci --lima-home "$dedicated_lima_dir" doctor --json`. Keep using that path for runs and resume. Each directory has its own lock, runtime recovery state, and guest Docker daemon.
+To keep multiple projects in separate VMs, use a distinct private directory per project. Pass `--lima-home "$dedicated_lima_dir"` before `vm init`, `vm status`, `doctor`, `run`, or `resume`. Each directory has its own lock, runtime recovery state, and guest Docker daemon.
 
 ## Use the Rosetta profile for AMD64 jobs
 
-On Apple Silicon with Rosetta installed, use `vm/lima-rosetta.yaml.in` in the same setup procedure for a dedicated instance. Keep the verified Ubuntu image path and digest. The template opts in to Apple's VZ translation runtime, mounts it read-only at `/mnt/lima-rosetta`, and registers its AMD64 interpreter in the guest. The standard template uses QEMU and accepts no host shares. [Lima Rosetta documentation](https://lima-vm.io/docs/config/multi-arch/#rosetta-intel-containers-on-arm-vm-on-arm-host)
+On Apple Silicon with Rosetta installed, pass `--profile rosetta` to `lirci vm init` (or render `vm/lima-rosetta.yaml.in` manually). Keep the verified Ubuntu image path and digest. The template opts in to Apple's VZ translation runtime, persists the read-only `/mnt/lima-rosetta` virtiofs mount in `/etc/fstab` and the x86-64 ELF handler in `/etc/binfmt.d/rosetta.conf` so registration survives VM reboots, and disables competing `qemu-x86_64` binfmt handlers. The standard template uses QEMU and accepts no host shares. [Lima Rosetta documentation](https://lima-vm.io/docs/config/multi-arch/#rosetta-intel-containers-on-arm-vm-on-arm-host)
 
-Run `lirci doctor` before executing jobs. The Rosetta profile requires the exact read-only runtime mount and records the translator SHA-256 in the backend fingerprint. Use a fresh run when switching profiles.
+Run `lirci doctor --json` before executing jobs. The Rosetta profile requires the exact read-only runtime mount, verifies that the Rosetta binfmt handler is enabled (reporting `LIMA_ROSETTA_BINFMT_DISABLED` if a reboot or older template dropped registration), and records the translator SHA-256 in the backend fingerprint. Use a fresh run when switching profiles.
 
 ## Resume an expected failure
 

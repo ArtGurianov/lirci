@@ -161,7 +161,10 @@ cat /proc/1/mounts
 QEMU_PROBE = "command -v qemu-x86_64-static >/dev/null || exit 1\n" + PROBE
 ROSETTA_PROBE = """set -eu
 registration=/proc/sys/fs/binfmt_misc/rosetta
-test "$(head -n 1 "$registration")" = enabled
+if [ ! -e "$registration" ] || [ "$(head -n 1 "$registration")" != enabled ]; then
+  printf '%s\\n' LOCALCI_ROSETTA_BINFMT_DISABLED
+  exit 41
+fi
 grep -Fxq 'interpreter /mnt/lima-rosetta/rosetta' "$registration"
 grep -Fxq 'flags: OCF' "$registration"
 test ! -e /proc/sys/fs/binfmt_misc/qemu-x86_64
@@ -260,10 +263,15 @@ class Lima:
         rosetta = "rosetta" in settings
         code, output = self.execute(ROSETTA_PROBE if rosetta else QEMU_PROBE, 30, 128 * 1024)
         if code:
+            if rosetta and b"LOCALCI_ROSETTA_BINFMT_DISABLED" in output:
+                raise Refused(
+                    "LIMA_ROSETTA_BINFMT_DISABLED: register /mnt/lima-rosetta/rosetta in /etc/binfmt.d and restart systemd-binfmt"
+                )
             raise Refused("LIMA_PROBE_FAILED: check the VM and provisioning; see acceptance docs")
         runtime = check_probe(output, rosetta=rosetta)
         value = {"runtime": runtime, "lima": version.decode("ascii").strip(),
-                 "config_sha256": digest(config_data), "instance": INSTANCE}
+                 "config_sha256": digest(config_data), "instance": INSTANCE,
+                 "amd64_binfmt": "rosetta" if rosetta else "qemu"}
         if host_loopback_disabled:
             value["host_loopback"] = False
         self.fingerprint = digest(canonical(value))

@@ -1,7 +1,8 @@
 """Offline policy evaluation for controller-authorized attempts."""
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
+import json
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -23,7 +24,7 @@ from .workflow import parse
 
 def add_arguments(parser):
     commands = parser.add_subparsers(dest="attest_action", required=True)
-    for action in ("run", "resume", "verify", "evidence"):
+    for action in ("run", "resume", "verify", "evidence", "preflight"):
         sub = commands.add_parser(action)
         sub.add_argument("--repo", type=Path, required=True, help="operator-selected local Git checkout")
         sub.add_argument("--policy", type=Path, required=True, help="private policy JSON")
@@ -34,6 +35,9 @@ def add_arguments(parser):
             sub.add_argument("--parallel", type=int, default=2, choices=[1, 2, 4])
             if action == "resume":
                 sub.add_argument("--parent", required=True, help="explicit sealed parent receipt SHA-256")
+        elif action == "preflight":
+            sub.add_argument("--parent", help="optional sealed parent receipt SHA-256 to inspect reuse eligibility")
+            sub.add_argument("--offline", action="store_true", help="skip live Lima VM doctor probe")
         else:
             sub.add_argument("--request", required=True, help="request ID from attest run or resume")
 
@@ -238,6 +242,150 @@ def evaluate_sealed(args, policy, context, clock):
     return decision, 1 if failed else 0
 
 
+def _read_generation_readonly(backend):
+    home = getattr(backend, "home", None)
+    if home is None:
+        return None
+    path = Path(home) / "resume-generation.json"
+    if not path.is_file() or path.is_symlink():
+        return None
+    try:
+        data = json.loads(path.read_bytes())
+    except (OSError, ValueError):
+        return None
+    if type(data) is dict and {"id", "closed", "runtime"} <= data.keys():
+        return data
+    return None
+
+
+def preflight(args, policy, context, backend_factory, clock):
+    """Read-only readiness check before attest run/resume; never mutates state or VM."""
+    now = clock()
+    blockers = []
+    warnings = []
+    parent_sha = getattr(args, "parent", None)
+    if parent_sha is not None and not matches(HEX256, parent_sha):
+        raise Refused("INVALID_PARENT_RECEIPT_SHA256")
+
+    if policy["schema"] == 2:
+        cm = prepared_sealed(args.repo, policy, context["candidate"])
+    else:
+        @contextmanager
+        def _v1():
+            with prepared(args.repo, policy, context["candidate"]) as (p, ident, src):
+                yield SealedPlan(p, ident, src)
+        cm = _v1()
+
+    with cm as prepared_run:
+        plan, identity, compiled = prepared_run.plan, prepared_run.identity, prepared_run.compiled
+        all_jobs = [job.id for job in plan.jobs]
+        configured_reuse = sorted(policy["resume"]["inputs"]) if policy["schema"] == 2 else []
+        adapter_reuse = sorted(compiled["reuse"]) if compiled is not None else []
+        unconfigured = sorted(set(adapter_reuse) - set(configured_reuse))
+        if adapter_reuse and not configured_reuse:
+            warnings.append("EMPTY_RESUME_INPUTS: adapter permits reusable jobs, but policy.resume.inputs is empty")
+        elif unconfigured:
+            warnings.append("PARTIAL_RESUME_INPUTS: some adapter-reusable jobs are omitted from policy.resume.inputs")
+
+        vm_info = {"checked": False}
+        live_generation = None
+        if not getattr(args, "offline", False):
+            try:
+                backend = backend_factory()
+                doctor = backend.verify()
+                fingerprint_match = backend.fingerprint == identity["backend_sha256"]
+                gen = _read_generation_readonly(backend)
+                live_generation = gen["id"] if gen and not gen.get("closed") and gen.get("runtime") == backend.fingerprint else None
+                vm_info = {
+                    "checked": True,
+                    "backend_sha256": backend.fingerprint,
+                    "backend_sha256_match": fingerprint_match,
+                    "host_loopback": doctor.get("host_loopback"),
+                    "amd64_binfmt": doctor.get("amd64_binfmt"),
+                    "generation_id": gen["id"] if gen else None,
+                    "generation_closed": gen["closed"] if gen else None,
+                }
+                if not fingerprint_match:
+                    blockers.append("POLICY_BACKEND_MISMATCH")
+                if doctor.get("host_loopback") is not False:
+                    warnings.append("HOST_LOOPBACK_NOT_DISABLED")
+            except (Refused, OSError) as error:
+                vm_info = {"checked": True, "error": str(error)}
+                blockers.append(str(error))
+
+        parent_info = {
+            "requested": parent_sha,
+            "status": "none",
+            "reason": None,
+            "reusable_jobs": [],
+            "execute_jobs": all_jobs,
+        }
+        if parent_sha is not None:
+            if policy["schema"] != 2:
+                parent_info["status"] = "incompatible"
+                parent_info["reason"] = "ATTESTED_RESUME_POLICY_REQUIRED"
+                blockers.append("ATTESTED_RESUME_POLICY_REQUIRED")
+            else:
+                db_path = args.state / "intents.sqlite3"
+                if not db_path.is_file() or db_path.is_symlink():
+                    parent_info["status"] = "incompatible"
+                    parent_info["reason"] = "LEDGER_NOT_FOUND"
+                    blockers.append("LEDGER_NOT_FOUND")
+                else:
+                    try:
+                        with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)) as db:
+                            db.row_factory = sqlite3.Row
+                            row = db.execute(
+                                "SELECT authorization FROM evidence_v2 WHERE sha = ?", (parent_sha,)
+                            ).fetchone()
+                            if row is None:
+                                raise Refused("EVIDENCE_SEAL_UNAVAILABLE_OR_SIZE_LIMIT")
+                            stored_auth = json.loads(row["authorization"])
+                            parent_gen = stored_auth["contract"]["generation"]
+                            if live_generation is not None and live_generation != parent_gen:
+                                raise Refused("EVIDENCE_GENERATION_MISMATCH")
+                            contract = evidence.contract_for(
+                                context, identity, live_generation or parent_gen, plan, policy, compiled
+                            )
+                            parent = evidence.read_chain(db, parent_sha, contract, now, extra_depth=1)
+                            prev = evidence.reusable(db, parent, contract, now)
+                            reusable = sorted(prev[1].keys()) if prev else []
+                            reusable_set = set(reusable)
+                            parent_info = {
+                                "requested": parent_sha,
+                                "status": "compatible",
+                                "reason": None,
+                                "reusable_jobs": reusable,
+                                "execute_jobs": [j for j in all_jobs if j not in reusable_set],
+                            }
+                            if not reusable:
+                                warnings.append("PARENT_HAS_ZERO_REUSABLE_JOBS")
+                    except (Refused, sqlite3.Error, ValueError, KeyError) as error:
+                        parent_info["status"] = "incompatible"
+                        parent_info["reason"] = str(error)
+                        blockers.append(str(error))
+
+    ready = not blockers
+    report = {
+        "schema": policy["schema"],
+        "ready": ready,
+        "blockers": blockers,
+        "warnings": warnings,
+        "candidate": context["candidate"],
+        "policy_sha256": context["policy_sha256"],
+        "execution_identity": identity,
+        "jobs": all_jobs,
+        "reuse": {
+            "configured_jobs": configured_reuse,
+            "adapter_reusable_jobs": adapter_reuse,
+            "unconfigured_adapter_jobs": unconfigured,
+        },
+        "vm": vm_info,
+        "parent": parent_info,
+    }
+    return report, 0 if ready else 1
+
+
 def trusted_context(args, now):
     policy = load_policy(args.policy)
     candidate = load_candidate(args.candidate, policy, now)
@@ -248,6 +396,8 @@ def dispatch(args, backend_factory, clock=lambda: int(time())):
     require_external_inputs(args.repo, args.policy, args.candidate, args.state)
     policy, context = trusted_context(args, clock())
     try:
+        if args.attest_action == "preflight":
+            return preflight(args, policy, context, backend_factory, clock)
         if policy["schema"] == 2:
             if args.attest_action in ("run", "resume"):
                 return run_sealed(args, policy, context, backend_factory, clock)

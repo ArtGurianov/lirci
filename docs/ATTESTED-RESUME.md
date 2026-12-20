@@ -24,6 +24,21 @@ Set `schema` to `2` in the policy document and add this object. The remaining fi
 
 Every `inputs` path must appear in `protected_paths`. Review the pinned content and workflow before admitting a job. An empty list asserts that the job has no external inputs. Omit jobs with unverified external inputs, including mutable image tags and shared service state. Their dependents run again even if their own inputs are admitted. The demo omits `smoke` because its operator-controlled guest flag is mutable.
 
+## Preflight before running or resuming
+
+Run a read-only preflight check before starting a long attested attempt:
+
+```sh
+lirci attest preflight \
+  --repo . \
+  --policy /path/to/policy.json \
+  --candidate /path/to/candidate.json \
+  --state /path/to/state \
+  [--parent SHA256] [--offline]
+```
+
+`attest preflight` never allocates a RunIntent, never writes to `intents.sqlite3`, and never closes the VM's resume generation. It validates the candidate (`head_sha`, `base_sha`, staleness), workflow plan, protected paths, and live Lima VM state (`amd64_binfmt`, `host_loopback`, `backend_sha256`, and recovery generation unless `--offline` is passed). It also warns if the adapter declares reusable jobs that are missing from `resume.inputs` (`EMPTY_RESUME_INPUTS` or `PARTIAL_RESUME_INPUTS`), and when `--parent SHA256` is supplied it opens the SQLite ledger in read-only mode to report the exact `reusable_jobs` and `execute_jobs` before you commit to a run. Exit code `0` means `ready: true`; exit code `1` reports blockers in JSON.
+
 ## Run, resume and verify
 
 Pass `--repo`, `--policy`, `--candidate` and `--state` to each `attest` command. Use the same state directory for the original run and subsequent resumes. It must be private and outside the candidate repository. Refresh the trusted candidate observation as needed while preserving the original head and base.
