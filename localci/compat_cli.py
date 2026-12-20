@@ -30,6 +30,8 @@ def add_arguments(parser):
         project_config.add_selection(sub)
         sub.add_argument("--base-ref", default="main")
         sub.add_argument("--event", default="pull_request", choices=("pull_request", "push", "workflow_dispatch"))
+        sub.add_argument("--job", action="append", default=[], metavar="JOB",
+                         help="select a workflow job and its prerequisites; repeat to select several jobs")
         if action in ("run", "resume"):
             sub.add_argument("--out", type=Path, required=True)
             project_config.add_parallel(sub)
@@ -77,7 +79,21 @@ def read_config(args):
     return config, digest(raw)
 
 
-def prepare(args):
+def select_jobs(nodes, groups):
+    requested = set(groups)
+    unknown = requested - {node["job"] for node in nodes}
+    if unknown:
+        raise Refused("COMPAT_UNKNOWN_JOB: " + ", ".join(repr(name) for name in sorted(unknown)))
+    selected = {node["id"] for node in nodes if node["job"] in requested}
+    # The compiler emits dependencies first. In reverse order each selected case
+    # can add its prerequisites before their turn, including expanded matrices.
+    for node in reversed(nodes):
+        if node["id"] in selected:
+            selected.update(node["needs"])
+    return [node for node in nodes if node["id"] in selected]
+
+
+def prepare(args, *, selected_jobs=()):
     prove(args.repo, args.head, args.base)
     checkout = args.checkout or args.head
     prove(args.repo, checkout, args.head)
@@ -96,6 +112,8 @@ def prepare(args):
     reuse_groups = compat.words(config["reuse"], "adapter.reuse")
     if set(reuse_groups) - {node["job"] for node in compiled["jobs"]}:
         raise Refused("COMPAT_ADAPTER_REUSE_JOB")
+    if selected_jobs:
+        compiled["jobs"] = select_jobs(compiled["jobs"], selected_jobs)
     compiled["launcher"] = args.launcher
     compiled["adapter_sha256"] = adapter_sha
     compiled["reuse"] = [node["id"] for node in compiled["jobs"] if node["job"] in reuse_groups]
@@ -117,7 +135,7 @@ def dispatch(args, backend_factory):
     action = args.compat_action
     settings = project_config.resolve(args)["settings"]
     args.adapter = settings["adapter"]["value"]
-    checkout, compiled, identity, profile, plan = prepare(args)
+    checkout, compiled, identity, profile, plan = prepare(args, selected_jobs=args.job)
     reuse = compiled["reuse"]
     if action == "plan":
         return {"identity_without_runtime": identity, **compiled}, 0

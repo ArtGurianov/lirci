@@ -92,6 +92,33 @@ class ProjectConfigTests(unittest.TestCase):
         self.assertEqual(self.call(*args, "--profile", "fast", "--parallel", "1")["settings"]["parallel"],
                          {"value": 1, "source": "cli"})
 
+    def test_select_jobs_preserves_transitive_needs_and_all_matrix_cases(self):
+        (self.repo / "workflow.yml").write_bytes(WORKFLOW + b"""  checks:
+    runs-on: ubuntu-latest
+    needs: consumer
+    strategy:
+      matrix:
+        part: ['one', 'two']
+    steps:
+      - run: echo ${{ matrix.part }}
+""")
+        self.head = self.commit()
+        selected = self.compat("plan", "--job", "checks", launcher=self.head, manifest=False)
+        self.assertEqual([job["id"] for job in selected["jobs"]],
+                         ["producer", "consumer", "checks--01", "checks--02"])
+        self.assertEqual([job["needs"] for job in selected["jobs"]],
+                         [[], ["producer"], ["consumer"], ["consumer"]])
+        self.assertEqual(selected["reuse"], ["producer"])
+        self.assertEqual(selected, self.compat("plan", "--job", "producer", "--job", "checks",
+                                               "--job", "checks", launcher=self.head, manifest=False))
+        full = self.compat("plan", launcher=self.head, manifest=False)
+        self.assertIn("optional", [job["id"] for job in full["jobs"]])
+        self.assertNotEqual(selected["identity_without_runtime"]["plan_sha256"],
+                            full["identity_without_runtime"]["plan_sha256"])
+        self.compat("run", "--job", "checks--01", "--out", str(self.root / "unknown-job"), "--trusted-code",
+                    launcher=self.head, manifest=False, expected=2, refusal="COMPAT_UNKNOWN_JOB")
+        self.assertFalse((self.root / "unknown-job").exists())
+
     def test_run_resume_and_inspect_in_both_directions(self):
         with patch("localci.compat_cli.Runtime", Runtime), patch("localci.compat_cli.schedule", wraps=schedule) as run:
             for use_manifest in (False, True):

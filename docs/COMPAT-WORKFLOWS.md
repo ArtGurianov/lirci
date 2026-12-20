@@ -41,6 +41,10 @@ lirci compat inspect --repo . --head "$head" --base "$base" --launcher "$reviewe
 
 The plan records the full source context, validated steps, expanded matrix values, job dependencies, and workflow and adapter digests. Attempt directories, ports, and resource names are runtime details. Use `--event` and `--base-ref` to represent the observed candidate. Hosted filters and concurrency settings remain at the provider. There is no implicit provider access and image pushes are refused.
 
+Repeat `--job JOB` on `compat plan`, `run`, `inspect`, or `resume` to select workflow jobs for Review. Use the job IDs declared in YAML. Selecting a matrix job includes every expanded case. LIRCI validates the complete workflow and adds the selected jobs' transitive `needs`. An unknown job is refused before execution. Without `--job`, the plan includes all jobs.
+
+Use the same effective job graph to inspect or resume a receipt. Reordering flags or explicitly selecting an already included prerequisite gives the same plan. A different graph is refused. Attestation continues to use its full policy-verified workflow.
+
 Conditions depending on job outputs or results are evaluated after their prerequisites finish. Outputs from a matrix group must agree across successful cases before a consumer uses them. Receipts distinguish a conditional skip from a dependency block or a job failure. Failure handlers can read outputs written before a step failed. Dependent jobs explicitly configured to run after failure can read the job outputs of a failed single case.
 
 Outputs and artifacts are tied to the job result in the host receipt. The host checks file names, byte counts and digests before materializing directly declared dependencies in the next job's `LIRCI_INPUT_ARTIFACTS` directory. Resume verifies the entire parent before execution. It reuses only explicitly allowed successful cases and reruns dependents of executed prerequisites. Every re-executed case gets a fresh checkout and fresh services. Downloads and immutable Docker layers can use the separate guest cache. Keep `reuse` empty until the inputs of each admitted job have been reviewed.
