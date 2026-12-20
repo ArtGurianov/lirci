@@ -193,6 +193,7 @@ class DoctorBinfmtAndOnboardingTests(unittest.TestCase):
                 self.assertEqual(out["gpg_signer_fingerprint"], pinned_fpr)
                 self.assertIn("--no-options", seen_argv[0])
                 self.assertIn("--no-auto-key-retrieve", seen_argv[0])
+                self.assertIn("--homedir", seen_argv[0])
                 self.assertIn("--no-default-keyring", seen_argv[0])
                 self.assertIn("--", seen_argv[0])
 

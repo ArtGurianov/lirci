@@ -122,9 +122,11 @@ def verify_gpg_bytes(
         sig_file.write_bytes(sig_bytes)
         argv = [gpg, "--no-options", "--no-auto-key-retrieve", "--batch", "--status-fd", "1"]
         if keyring_bytes is not None:
+            gpg_home = tmp_root / "gnupg"
+            gpg_home.mkdir(mode=0o700)
             keyring_file = tmp_root / "trusted.gpg"
             keyring_file.write_bytes(keyring_bytes)
-            argv += ["--no-default-keyring", "--keyring", str(keyring_file)]
+            argv += ["--homedir", str(gpg_home), "--no-default-keyring", "--keyring", str(keyring_file)]
         argv += ["--verify", "--", str(sig_file), str(sums_file)]
         proc = subprocess.run(argv, capture_output=True, text=True, timeout=30)
 
