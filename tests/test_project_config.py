@@ -156,6 +156,23 @@ class ProjectConfigTests(unittest.TestCase):
             self.assertEqual(backend.called, [])
             self.assertFalse(follow.exists())
 
+    def test_receipt_refuses_a_different_job_selection(self):
+        first = self.root / "selected"
+        follow = self.root / "follow"
+        with patch("localci.compat_cli.Runtime", Runtime):
+            run = self.compat("run", "--job", "consumer", "--out", str(first), "--trusted-code",
+                              backend=Backend())
+            inspected = self.compat("inspect", "--job", "producer", "--job", "consumer",
+                                    "--receipt", str(first))
+            self.assertEqual(inspected, run)
+            self.compat("inspect", "--job", "producer", "--receipt", str(first),
+                        expected=2, refusal="IDENTITY_MISMATCH")
+            backend = Backend()
+            self.compat("resume", "--job", "producer", "--receipt", str(first), "--out", str(follow),
+                        "--trusted-code", backend=backend, expected=2, refusal="IDENTITY_MISMATCH")
+            self.assertEqual(backend.called, [])
+            self.assertFalse(follow.exists())
+
     def test_validate_rejects_bad_schema_duplicate_keys_and_invalid_values(self):
         self.path.write_text(MANIFEST)
         args = ("config", "validate", "--manifest", str(self.path))
