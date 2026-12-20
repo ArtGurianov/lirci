@@ -270,12 +270,11 @@ class Lima:
             raise Refused("LIMA_PROBE_FAILED: check the VM and provisioning; see acceptance docs")
         runtime = check_probe(output, rosetta=rosetta)
         value = {"runtime": runtime, "lima": version.decode("ascii").strip(),
-                 "config_sha256": digest(config_data), "instance": INSTANCE,
-                 "amd64_binfmt": "rosetta" if rosetta else "qemu"}
+                 "config_sha256": digest(config_data), "instance": INSTANCE}
         if host_loopback_disabled:
             value["host_loopback"] = False
         self.fingerprint = digest(canonical(value))
-        return value
+        return {**value, "amd64_binfmt": "rosetta" if rosetta else "qemu"}
 
     def _generation_identity(self):
         disk = (self.home / INSTANCE / "disk").lstat()

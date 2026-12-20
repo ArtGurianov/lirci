@@ -3,6 +3,7 @@ from functools import partial
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import uuid
@@ -60,6 +61,11 @@ def main(argv=None, backend_factory=Lima, *, prog=None):
     args = arguments(argv, prog or "python -m localci")
     if args.lima_home is not None:
         backend_factory = partial(backend_factory, home=args.lima_home)
+    prev_term = None
+    if args.action in {"compat", "attest", "run", "resume"}:
+        def _on_sigterm(_signum, _frame):
+            raise SystemExit(143)
+        prev_term = signal.signal(signal.SIGTERM, _on_sigterm)
     try:
         if args.action == "compat":
             result, code = compat_cli.dispatch(args, backend_factory)
@@ -148,6 +154,9 @@ def main(argv=None, backend_factory=Lima, *, prog=None):
     except (Refused, OSError, subprocess.SubprocessError) as error:
         print(f"{prog or 'local-ci'}: {error}", file=sys.stderr)
         return 2
+    finally:
+        if prev_term is not None:
+            signal.signal(signal.SIGTERM, prev_term)
 
 
 def show(directory, sha, rows, complete):

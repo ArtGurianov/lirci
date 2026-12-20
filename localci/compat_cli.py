@@ -155,7 +155,11 @@ def dispatch(args, backend_factory):
             if action == "resume":
                 replay = Cases(compiled, args.receipt, reuse=reuse)
                 previous = verify(args.receipt, plan, identity, case_driver=replay)
-            args.out.mkdir(mode=0o700)
+            parent_fd = os.open(args.out.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                os.mkdir(args.out.name, 0o700, dir_fd=parent_fd)
+            finally:
+                os.close(parent_fd)
             source = git_bundle(args.repo, checkout)
         except (OSError, ValueError):
             finish.append(True)

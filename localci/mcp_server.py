@@ -1,20 +1,23 @@
 """Stdlib-only JSON-RPC 2.0 Model Context Protocol (MCP) server for LIRCI.
 
-Exposes read-only inspection/planning/preflight tools by default. Diagnostic
-`compat run` and `compat resume` require operator server opt-in via
-`--allow-execution` (and should be scoped with `--allowed-repo` and
-`--allowed-root`). Passing `trusted_code: true` from a model is a call-contract
-check, not independent operator approval, and MCP tool annotations are advisory
-only. Attestation mutation (`attest run/resume/verify`) and status publishing
+Exposes read-only inspection/planning/preflight tools by default, scoped to
+operator-provided `--allowed-repo` / `--default-repo` and `--allowed-root`
+allowlists (fail-closed when omitted). Diagnostic `compat run` and `compat
+resume` require operator server opt-in via `--allow-execution` plus explicit
+allowlists. Passing `trusted_code: true` from a model is a call-contract check,
+not independent operator approval, and MCP tool annotations are advisory only.
+Attestation mutation (`attest run/resume/verify`) and status publishing
 (`publish-check`) are intentionally not exposed to AI agents.
 """
 from __future__ import annotations
 
+import io
 import json
 import os
 from pathlib import Path
 import re
 import signal
+import stat
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -26,7 +29,7 @@ from .model import Refused
 from .receipt import verify
 
 PROTOCOL_VERSION = "2025-03-26"
-SUPPORTED_PROTOCOLS = {"2024-11-05", "2025-03-26"}
+SUPPORTED_PROTOCOLS = {"2024-11-05", "2025-03-26", "2025-06-18"}
 DEFAULT_LOG_LINES = 120
 MAX_LOG_LINES = 500
 DEFAULT_LOG_BYTES = 16 * 1024
@@ -39,6 +42,8 @@ MAX_EXECUTION_TIMEOUT = 14400
 
 SECRET_PATTERNS = (
     re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"),
+    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*$"),
+    re.compile(r"^(?:[A-Za-z0-9+/=\s]{24,}\n)?-----END [A-Z0-9 ]*PRIVATE KEY-----", re.MULTILINE),
     re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{20,}\b"),
     re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
     re.compile(r"\bglpat-[A-Za-z0-9_-]{16,}\b"),
@@ -51,7 +56,7 @@ def add_arguments(parser):
     parser.add_argument(
         "--allow-execution",
         action="store_true",
-        help="operator opt-in permitting diagnostic compat run/resume tool calls",
+        help="operator opt-in permitting diagnostic compat run/resume tool calls (requires --allowed-repo/--default-repo and --allowed-root)",
     )
     parser.add_argument(
         "--default-repo",
@@ -157,7 +162,7 @@ def _tool_definitions(*, allow_execution: bool) -> list[dict]:
         },
         {
             "name": "lirci_job_log",
-            "description": "Verify a compat receipt directory and read a bounded, secret-scrubbed tail of one verified job's log for failure diagnosis.",
+            "description": "Verify a compat receipt directory and read a bounded, best-effort secret-scrubbed tail of one verified job's log for failure diagnosis.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -248,23 +253,55 @@ def _redact_secrets(text: str) -> tuple[str, bool]:
     return out, redacted
 
 
-def _has_symlink_below_root(raw_path: Path, root: Path) -> bool:
-    """Return True if any path segment below an allowed root is a symlink."""
-    # Walk only the prefix that overlaps with root (after realpath of the root's parent)
-    # so macOS system symlinks like /var -> /private/var above root do not false-positive.
-    resolved = Path(os.path.realpath(raw_path)) if os.path.lexists(raw_path) else (
-        Path(os.path.realpath(raw_path.parent)) / raw_path.name
-    )
-    if resolved == root:
-        return os.path.lexists(raw_path) and raw_path.is_symlink()
-    rel_parts = resolved.relative_to(root).parts
-    # Reconstruct the candidate path starting from raw_path walking up len(rel_parts) levels.
-    check = raw_path
-    for _ in range(len(rel_parts)):
-        if os.path.lexists(check) and check.is_symlink():
-            return True
-        check = check.parent
-    return False
+def _redact_payload(obj):
+    """Recursively apply best-effort secret scrubbing to all string values in a JSON payload."""
+    if type(obj) is str:
+        return _redact_secrets(obj)[0]
+    if type(obj) is list:
+        return [_redact_payload(item) for item in obj]
+    if type(obj) is dict:
+        return {k: _redact_payload(v) for k, v in obj.items()}
+    return obj
+
+
+def _walk_nofollow_from_root(root_real: Path, rel_parts: tuple[str, ...], *, key: str, must_exist: bool) -> Path:
+    """Anchor on root_real and walk every path segment with O_DIRECTORY | O_NOFOLLOW."""
+    try:
+        cur_fd = os.open(root_real, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError as error:
+        raise Refused(f"MCP_ALLOWED_ROOT_UNAVAILABLE: {key}") from error
+    try:
+        if not rel_parts:
+            return root_real
+        for seg in rel_parts[:-1]:
+            try:
+                nxt_fd = os.open(seg, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
+            except FileNotFoundError as error:
+                raise Refused(f"MCP_PARENT_NOT_FOUND: {key}") from error
+            except OSError as error:
+                # ELOOP / ENOTDIR on symlink or non-directory component.
+                try:
+                    st = os.lstat(seg, dir_fd=cur_fd)
+                    if stat.S_ISLNK(st.st_mode):
+                        raise Refused(f"MCP_SYMLINK_REFUSED: {key}") from error
+                except OSError:
+                    pass
+                raise Refused(f"MCP_PARENT_NOT_FOUND: {key}") from error
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+
+        leaf = rel_parts[-1]
+        try:
+            st = os.lstat(leaf, dir_fd=cur_fd)
+        except FileNotFoundError as error:
+            if must_exist:
+                raise Refused(f"MCP_PATH_NOT_FOUND: {key}") from error
+            return root_real.joinpath(*rel_parts)
+        if stat.S_ISLNK(st.st_mode):
+            raise Refused(f"MCP_SYMLINK_REFUSED: {key}")
+        return root_real.joinpath(*rel_parts)
+    finally:
+        os.close(cur_fd)
 
 
 def _validate_host_path(
@@ -272,38 +309,41 @@ def _validate_host_path(
     *,
     key: str,
     must_exist: bool,
-    allowed_roots: tuple[Path, ...],
+    allowed_root_pairs: tuple[tuple[Path, Path], ...],
+    lima_home: Path | None = None,
 ) -> Path:
     if "\x00" in raw:
         raise Refused(f"MCP_INVALID_ARGUMENT: {key}")
+    if not allowed_root_pairs:
+        raise Refused(f"MCP_ALLOWED_ROOT_REQUIRED: pass --allowed-root before using {key}")
     path = Path(raw)
     if ".." in path.parts:
         raise Refused(f"MCP_PATH_TRAVERSAL_REFUSED: {key}")
     if not path.is_absolute():
         raise Refused(f"MCP_ABSOLUTE_PATH_REQUIRED: {key}")
-    if os.path.lexists(path) and path.is_symlink():
-        raise Refused(f"MCP_SYMLINK_REFUSED: {key}")
-    if must_exist and not os.path.lexists(path):
-        raise Refused(f"MCP_PATH_NOT_FOUND: {key}")
-    if not must_exist:
-        parent = path.parent
-        if not parent.exists():
-            raise Refused(f"MCP_PARENT_NOT_FOUND: {key}")
-        if parent.is_symlink():
+
+    matched_real = None
+    rel_parts = None
+    for raw_root, real_root in allowed_root_pairs:
+        if path == raw_root or path.is_relative_to(raw_root):
+            matched_real = real_root
+            rel_parts = path.relative_to(raw_root).parts
+            break
+        if path == real_root or path.is_relative_to(real_root):
+            matched_real = real_root
+            rel_parts = path.relative_to(real_root).parts
+            break
+    if matched_real is None:
+        # Still distinguish direct symlink targets outside root for explicitness if present.
+        if os.path.lexists(path) and path.is_symlink():
             raise Refused(f"MCP_SYMLINK_REFUSED: {key}")
-        resolved = Path(os.path.realpath(parent)) / path.name
-    else:
-        resolved = Path(os.path.realpath(path))
-    if allowed_roots:
-        matched_root = None
-        for root in allowed_roots:
-            if resolved == root or resolved.is_relative_to(root):
-                matched_root = root
-                break
-        if matched_root is None:
-            raise Refused(f"MCP_PATH_OUTSIDE_ALLOWED_ROOT: {key}")
-        if _has_symlink_below_root(path, matched_root):
-            raise Refused(f"MCP_SYMLINK_REFUSED: {key}")
+        raise Refused(f"MCP_PATH_OUTSIDE_ALLOWED_ROOT: {key}")
+
+    resolved = _walk_nofollow_from_root(matched_real, rel_parts, key=key, must_exist=must_exist)
+    if lima_home is not None:
+        real_lima = Path(os.path.realpath(lima_home))
+        if resolved == real_lima or resolved.is_relative_to(real_lima):
+            raise Refused(f"MCP_PATH_INSIDE_LIMA_HOME: {key}")
     return resolved
 
 
@@ -411,13 +451,21 @@ class MCPServer:
         if self.default_repo is not None and self.default_repo not in repos:
             repos.append(self.default_repo)
         self.allowed_repos = tuple(repos)
-        self.allowed_roots = tuple(Path(os.path.realpath(r)) for r in allowed_roots)
+        self._allowed_root_pairs = tuple((Path(r), Path(os.path.realpath(r))) for r in allowed_roots)
+        self.allowed_roots = tuple(pair[1] for pair in self._allowed_root_pairs)
+        if self.allow_execution and (not self.allowed_repos or not self.allowed_roots):
+            raise Refused(
+                "MCP_ALLOWLIST_REQUIRED: --allow-execution requires --allowed-repo/--default-repo and --allowed-root"
+            )
         self.execution_timeout = execution_timeout
         self.lima_home = lima_home
         self.subprocess_execution = subprocess_execution
+        self.protocol_version = PROTOCOL_VERSION
         self._active_proc: subprocess.Popen | None = None
 
     def _repo_path(self, params: dict) -> Path:
+        if not self.allowed_repos:
+            raise Refused("MCP_ALLOWED_REPO_REQUIRED: pass --allowed-repo or --default-repo")
         raw = params.get("repo")
         if raw is None:
             if self.default_repo is None:
@@ -429,10 +477,12 @@ class MCPServer:
             path = Path(raw)
             if ".." in path.parts:
                 raise Refused("MCP_PATH_TRAVERSAL_REFUSED: repo")
+            if not path.is_absolute():
+                raise Refused("MCP_ABSOLUTE_PATH_REQUIRED: repo")
             if os.path.lexists(path) and path.is_symlink():
                 raise Refused("MCP_SYMLINK_REFUSED: repo")
             resolved = Path(os.path.realpath(path))
-        if self.allowed_repos and resolved not in self.allowed_repos:
+        if resolved not in self.allowed_repos:
             raise Refused("MCP_REPO_NOT_ALLOWED")
         return resolved
 
@@ -450,11 +500,17 @@ class MCPServer:
         receipt_raw = _require_str(params, "receipt", required=action in {"inspect", "resume"})
         out_raw = _require_str(params, "out", required=action in {"run", "resume"})
         receipt = (
-            _validate_host_path(receipt_raw, key="receipt", must_exist=True, allowed_roots=self.allowed_roots)
+            _validate_host_path(
+                receipt_raw, key="receipt", must_exist=True,
+                allowed_root_pairs=self._allowed_root_pairs, lima_home=self.lima_home,
+            )
             if receipt_raw is not None else None
         )
         out = (
-            _validate_host_path(out_raw, key="out", must_exist=False, allowed_roots=self.allowed_roots)
+            _validate_host_path(
+                out_raw, key="out", must_exist=False,
+                allowed_root_pairs=self._allowed_root_pairs, lima_home=self.lima_home,
+            )
             if out_raw is not None else None
         )
         trusted = params.get("trusted_code", False)
@@ -495,7 +551,8 @@ class MCPServer:
         except subprocess.TimeoutExpired as error:
             _terminate_process_group(proc)
             raise Refused(
-                f"MCP_EXECUTION_TIMEOUT: exceeded {self.execution_timeout}s; terminated child process group"
+                f"MCP_EXECUTION_TIMEOUT: exceeded {self.execution_timeout}s; terminated child process group "
+                "(VM may be marked interrupted and require documented recovery)"
             ) from error
         except BaseException:
             _terminate_process_group(proc)
@@ -573,11 +630,17 @@ class MCPServer:
                 raise Refused(f"MCP_UNKNOWN_JOB_ID: {job_id}")
             raw = logs.get(job_id) or b""
             total_bytes = len(raw)
-            sliced = raw[-max_bytes:] if total_bytes > max_bytes else raw
-            text = sliced.decode("utf-8", errors="replace")
-            lines = text.splitlines()
+            # Redact full decoded log before slicing so multi-line PEM blocks cannot split across tail bounds.
+            full_text, redacted = _redact_secrets(raw.decode("utf-8", errors="replace"))
+            encoded_scrubbed = full_text.encode("utf-8")
+            truncated_bytes = len(encoded_scrubbed) > max_bytes
+            sliced_text = (
+                encoded_scrubbed[-max_bytes:].decode("utf-8", errors="replace")
+                if truncated_bytes else full_text
+            )
+            lines = sliced_text.splitlines()
             truncated_lines = len(lines) > tail_lines
-            tail, redacted = _redact_secrets("\n".join(lines[-tail_lines:]))
+            tail = "\n".join(lines[-tail_lines:])
             row = rows[job_id]
             return {
                 "job": job_id,
@@ -585,7 +648,7 @@ class MCPServer:
                 "code": row["code"],
                 "reused_from": row["reused_from"],
                 "total_bytes": total_bytes,
-                "truncated": total_bytes > max_bytes or truncated_lines,
+                "truncated": truncated_bytes or truncated_lines,
                 "redacted": redacted,
                 "log_tail": tail,
             }, False
@@ -596,13 +659,16 @@ class MCPServer:
                 raise Refused("MCP_INVALID_ARGUMENT: offline")
             parent = _require_str(params, "parent", required=False)
             policy = _validate_host_path(
-                _require_str(params, "policy"), key="policy", must_exist=True, allowed_roots=self.allowed_roots
+                _require_str(params, "policy"), key="policy", must_exist=True,
+                allowed_root_pairs=self._allowed_root_pairs, lima_home=self.lima_home,
             )
             candidate = _validate_host_path(
-                _require_str(params, "candidate"), key="candidate", must_exist=True, allowed_roots=self.allowed_roots
+                _require_str(params, "candidate"), key="candidate", must_exist=True,
+                allowed_root_pairs=self._allowed_root_pairs, lima_home=self.lima_home,
             )
             state = _validate_host_path(
-                _require_str(params, "state"), key="state", must_exist=True, allowed_roots=self.allowed_roots
+                _require_str(params, "state"), key="state", must_exist=True,
+                allowed_root_pairs=self._allowed_root_pairs, lima_home=self.lima_home,
             )
             args = SimpleNamespace(
                 attest_action="preflight",
@@ -633,19 +699,24 @@ class MCPServer:
 
     def handle_message(self, message: dict) -> dict | None:
         if type(message) is not dict or message.get("jsonrpc") != "2.0" or type(message.get("method")) is not str:
-            return _error(message.get("id") if isinstance(message, dict) else None, -32600, "Invalid Request")
+            return _error(None, -32600, "Invalid Request")
         method = message["method"]
-        msg_id = message.get("id")
         is_notification = "id" not in message
+        msg_id = message.get("id")
+        if not is_notification and (isinstance(msg_id, bool) or not isinstance(msg_id, (str, int, type(None)))):
+            return _error(None, -32600, "Invalid Request: invalid id type")
 
-        if method.startswith("notifications/"):
+        # JSON-RPC 2.0 §4.1: notifications MUST NOT receive a response.
+        if is_notification or method.startswith("notifications/"):
             return None
+
         if method == "ping":
-            return None if is_notification else _result(msg_id, {})
+            return _result(msg_id, {})
         if method == "initialize":
             params = message.get("params") or {}
             requested = params.get("protocolVersion", PROTOCOL_VERSION) if isinstance(params, dict) else PROTOCOL_VERSION
             negotiated = requested if requested in SUPPORTED_PROTOCOLS else PROTOCOL_VERSION
+            self.protocol_version = negotiated
             return _result(msg_id, {
                 "protocolVersion": negotiated,
                 "capabilities": {"tools": {}},
@@ -666,58 +737,97 @@ class MCPServer:
             except (Refused, OSError, subprocess.SubprocessError) as error:
                 payload = {"error": str(error)}
                 is_error = True
+            except Exception as error:
+                return _error(msg_id, -32603, _redact_secrets(f"Internal error: {type(error).__name__}: {error}")[0])
+            payload = _redact_payload(payload)
             serialized = json.dumps(payload, indent=2, ensure_ascii=True)
             if len(serialized.encode("utf-8")) > MAX_RESPONSE_BYTES:
                 payload = {"error": "MCP_RESPONSE_TOO_LARGE", "limit_bytes": MAX_RESPONSE_BYTES}
                 serialized = json.dumps(payload, indent=2, ensure_ascii=True)
                 is_error = True
-            return _result(msg_id, {
+            tool_result = {
                 "content": [{"type": "text", "text": serialized}],
-                "structuredContent": payload,
                 "isError": is_error,
-            })
-        if is_notification:
-            return None
+            }
+            if not is_error and self.protocol_version >= "2025-06-18":
+                tool_result["structuredContent"] = payload
+            return _result(msg_id, tool_result)
         return _error(msg_id, -32601, f"Method not found: {method}")
 
-    def _read_next_raw(self, reader) -> tuple[str | None, bool, str | None]:
-        """Read one JSON-RPC message (newline-delimited or Content-Length framed).
+    def _drain_bytes(self, reader, remaining: int) -> None:
+        while remaining > 0:
+            chunk = reader.read(min(65536, remaining))
+            if not chunk:
+                break
+            remaining -= len(chunk)
 
-        Returns (raw_json_or_none, use_content_length_reply, framing_error_or_none).
-        """
+    def _read_next_raw(self, reader) -> tuple[bytes | None, bool, str | None]:
+        """Read one JSON-RPC message (NDJSON or RFC-style Content-Length headers) using exact UTF-8 bytes."""
         while True:
             line = reader.readline(MAX_REQUEST_BYTES + 1)
             if not line:
                 return None, False, None
-            if len(line.encode("utf-8")) > MAX_REQUEST_BYTES and not line.endswith("\n"):
-                # Drain the remainder of the oversized line without unbounded memory growth.
+            if len(line) > MAX_REQUEST_BYTES and not line.endswith(b"\n"):
                 while True:
                     chunk = reader.readline(65536)
-                    if not chunk or chunk.endswith("\n"):
+                    if not chunk or chunk.endswith(b"\n"):
                         break
-                return "", False, "Request exceeds maximum allowed size"
+                return b"", False, "Request exceeds maximum allowed size"
             stripped = line.strip()
             if not stripped:
                 continue
-            if stripped.lower().startswith("content-length:"):
-                try:
-                    length = int(stripped.split(":", 1)[1].strip())
-                except ValueError:
-                    return "", True, "Invalid Content-Length header"
-                if length < 0 or length > MAX_REQUEST_BYTES:
-                    return "", True, "Request exceeds maximum allowed size"
-                # Consume remaining header lines until empty line.
+            # Detect header-framed message (Content-Length or Content-Type first header).
+            if b":" in stripped and not stripped.startswith(b"{") and not stripped.startswith(b"["):
+                headers = {}
+                cur = stripped
+                header_bytes = len(line)
+                invalid_header = False
                 while True:
-                    hdr = reader.readline(4096)
-                    if not hdr or hdr in ("\r\n", "\n"):
+                    if b":" not in cur:
+                        invalid_header = True
+                    else:
+                        k, v = cur.split(b":", 1)
+                        headers[k.strip().lower()] = v.strip()
+                    nxt = reader.readline(4096)
+                    if not nxt or nxt in (b"\r\n", b"\n"):
                         break
+                    header_bytes += len(nxt)
+                    if header_bytes > 16384:
+                        return b"", True, "Header block exceeds maximum allowed size"
+                    cur = nxt.strip()
+                if invalid_header or b"content-length" not in headers:
+                    return b"", True, "Invalid Content-Length header"
+                try:
+                    length = int(headers[b"content-length"].decode("ascii"))
+                except (ValueError, UnicodeDecodeError):
+                    return b"", True, "Invalid Content-Length header"
+                if length < 0 or length > MAX_REQUEST_BYTES:
+                    if length > 0:
+                        self._drain_bytes(reader, length)
+                    return b"", True, "Request exceeds maximum allowed size"
                 body = reader.read(length)
+                if len(body) < length:
+                    return None, True, None
                 return body, True, None
             return stripped, False, None
 
     def serve(self, stdin=None, stdout=None) -> int:
-        reader = sys.stdin if stdin is None else stdin
-        writer = sys.stdout if stdout is None else stdout
+        if stdin is None:
+            reader = sys.stdin.buffer
+        elif isinstance(stdin, io.TextIOBase):
+            reader = io.BytesIO(stdin.read().encode("utf-8"))
+        else:
+            reader = stdin
+
+        text_writer = False
+        if stdout is None:
+            writer = sys.stdout.buffer
+        elif isinstance(stdout, io.TextIOBase):
+            writer = stdout
+            text_writer = True
+        else:
+            writer = stdout
+
         while True:
             raw, framed, frame_error = self._read_next_raw(reader)
             if raw is None:
@@ -726,18 +836,22 @@ class MCPServer:
                 response = _error(None, -32600, frame_error)
             else:
                 try:
-                    message = json.loads(raw)
-                except json.JSONDecodeError:
+                    message = json.loads(raw.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
                     response = _error(None, -32700, "Parse error")
                 else:
                     response = self.handle_message(message)
             if response is not None:
                 encoded = json.dumps(response, separators=(",", ":"), ensure_ascii=True)
+                payload_bytes = encoded.encode("utf-8")
                 if framed:
-                    payload_bytes = encoded.encode("utf-8")
-                    writer.write(f"Content-Length: {len(payload_bytes)}\r\n\r\n{encoded}")
+                    out_bytes = f"Content-Length: {len(payload_bytes)}\r\n\r\n".encode("ascii") + payload_bytes
                 else:
-                    writer.write(encoded + "\n")
+                    out_bytes = payload_bytes + b"\n"
+                if text_writer:
+                    writer.write(out_bytes.decode("utf-8"))
+                else:
+                    writer.write(out_bytes)
                 writer.flush()
         return 0
 

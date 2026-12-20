@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import time
@@ -129,18 +130,24 @@ def session(root, directory, namespace):
 
 
 def main():
+    def _on_signal(_signum, _frame):
+        raise SystemExit(143)
+
+    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGHUP, _on_signal)
     root, directory, namespace = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
     try:
         return session(root, directory, namespace)
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
-        # Everything provisioned by this job has an owner label. Confirm cleanup on errors as well.
-        print(str(error), file=sys.stderr)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, SystemExit) as error:
+        # Everything provisioned by this job has an owner label. Confirm cleanup on errors/signals as well.
+        if not isinstance(error, SystemExit):
+            print(str(error), file=sys.stderr)
         try:
             label = json.loads((directory / "spec.json").read_bytes())["runtime"]["resource_label"]
             clean(namespace, label)
         except (OSError, ValueError, subprocess.SubprocessError):
             print("COMPAT_CLEANUP_UNCONFIRMED", file=sys.stderr)
-        return 125
+        return 143 if isinstance(error, SystemExit) else 125
 
 
 if __name__ == "__main__":

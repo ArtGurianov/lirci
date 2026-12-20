@@ -9,14 +9,20 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 
 from .backend import INSTANCE, LIMA_HOME, PATH, profile as validate_profile
 from .model import HEX256, Refused, digest
+from .receipt import private_dir, read_at
 
 IMAGE_PATH_RE = re.compile(r"^[A-Za-z0-9._/-]{1,200}\.img$")
 MEMORY_RE = re.compile(r"^[1-9][0-9]{0,2}GiB$")
 DISK_RE = re.compile(r"^[1-9][0-9]{1,3}GiB$")
+GPG_FPR_RE = re.compile(r"^[A-Fa-f0-9]{40}$")
 UBUNTU_IMAGE_NAME = "ubuntu-24.04-server-cloudimg-arm64.img"
+MAX_SUMS_BYTES = 1024 * 1024
+MAX_SIG_BYTES = 64 * 1024
+MAX_KEYRING_BYTES = 4 * 1024 * 1024
 
 
 def add_arguments(parser):
@@ -31,6 +37,8 @@ def add_arguments(parser):
     init.add_argument("--image-sha256", help="64-hex SHA-256 of the verified Ubuntu ARM64 image")
     init.add_argument("--from-ubuntu-sums", type=Path, help="path to a locally verified Ubuntu SHA256SUMS file")
     init.add_argument("--verify-gpg", type=Path, help="optional detached GPG signature (SHA256SUMS.gpg) verified with gpg before reading --from-ubuntu-sums")
+    init.add_argument("--gpg-fingerprint", help="40-hex trusted GPG key fingerprint required when using --verify-gpg")
+    init.add_argument("--gpg-keyring", type=Path, help="optional isolated GPG keyring file passed with --no-default-keyring when using --verify-gpg")
     init.add_argument("--release-dir", help="release directory under cloud-images.ubuntu.com when using --from-ubuntu-sums (e.g. releases/noble/release-20260401)")
     init.add_argument("--cpus", type=int, default=4)
     init.add_argument("--memory", default="8GiB")
@@ -49,13 +57,35 @@ def _resolve_lima_home(args) -> Path:
     return Path.home() / LIMA_HOME
 
 
-def parse_ubuntu_sha256sums(sums_path: Path, release_dir: str, image_name: str = UBUNTU_IMAGE_NAME) -> tuple[str, str]:
+def _read_regular_file(path: Path, limit: int, code: str) -> bytes:
+    """Open a regular non-symlink file once with O_NOFOLLOW/O_NONBLOCK and a strict size bound."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as error:
+        raise Refused(code) from error
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+            raise Refused(code)
+        with os.fdopen(fd, "rb") as stream:
+            fd = -1
+            data = stream.read(limit + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(data) > limit:
+        raise Refused(code)
+    return data
+
+
+def parse_ubuntu_sha256sums_bytes(raw_bytes: bytes, release_dir: str, image_name: str = UBUNTU_IMAGE_NAME) -> tuple[str, str]:
     clean_dir = release_dir.strip("/")
     if not clean_dir or ".." in clean_dir.split("/") or not re.fullmatch(r"[A-Za-z0-9._/-]{1,160}", clean_dir):
         raise Refused("VM_RELEASE_DIR_INVALID")
-    if not sums_path.is_file() or sums_path.is_symlink():
-        raise Refused("VM_SHA256SUMS_INVALID")
-    raw = sums_path.read_text(encoding="utf-8")
+    try:
+        raw = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise Refused("VM_SHA256SUMS_INVALID") from error
     pattern = re.compile(rf"^([a-f0-9]{{64}})\s+\*?{re.escape(image_name)}$")
     matches = [m.group(1) for line in raw.splitlines() if (m := pattern.match(line.strip()))]
     if len(matches) != 1:
@@ -63,30 +93,82 @@ def parse_ubuntu_sha256sums(sums_path: Path, release_dir: str, image_name: str =
     return f"{clean_dir}/{image_name}", matches[0]
 
 
-def verify_gpg_signature(sums_path: Path, sig_path: Path) -> str:
-    if not sums_path.is_file() or sums_path.is_symlink():
-        raise Refused("VM_SHA256SUMS_INVALID")
-    if not sig_path.is_file() or sig_path.is_symlink():
-        raise Refused("VM_GPG_SIGNATURE_INVALID")
+def parse_ubuntu_sha256sums(sums_path: Path, release_dir: str, image_name: str = UBUNTU_IMAGE_NAME) -> tuple[str, str]:
+    raw_bytes = _read_regular_file(sums_path, MAX_SUMS_BYTES, "VM_SHA256SUMS_INVALID")
+    return parse_ubuntu_sha256sums_bytes(raw_bytes, release_dir, image_name)
+
+
+def verify_gpg_bytes(
+    sums_bytes: bytes,
+    sig_bytes: bytes,
+    expected_fingerprint: str,
+    *,
+    keyring_bytes: bytes | None = None,
+) -> str:
+    """Verify detached GPG signature over exact in-memory bytes and enforce expected key fingerprint."""
+    if not expected_fingerprint or not GPG_FPR_RE.fullmatch(expected_fingerprint):
+        raise Refused("VM_GPG_FINGERPRINT_INVALID: supply a 40-character hex GPG key fingerprint")
+    expected = expected_fingerprint.upper()
     gpg = shutil.which("gpg")
     if not gpg:
         raise Refused("VM_GPG_UNAVAILABLE: install GnuPG or verify SHA256SUMS manually before passing it")
-    proc = subprocess.run(
-        [gpg, "--batch", "--status-fd", "1", "--verify", str(sig_path), str(sums_path)],
-        capture_output=True, text=True, timeout=30,
-    )
+
+    with tempfile.TemporaryDirectory(prefix="lirci-gpg-") as tmp:
+        os.chmod(tmp, 0o700)
+        tmp_root = Path(tmp)
+        sums_file = tmp_root / "SHA256SUMS"
+        sig_file = tmp_root / "SHA256SUMS.gpg"
+        sums_file.write_bytes(sums_bytes)
+        sig_file.write_bytes(sig_bytes)
+        argv = [gpg, "--no-options", "--no-auto-key-retrieve", "--batch", "--status-fd", "1"]
+        if keyring_bytes is not None:
+            keyring_file = tmp_root / "trusted.gpg"
+            keyring_file.write_bytes(keyring_bytes)
+            argv += ["--no-default-keyring", "--keyring", str(keyring_file)]
+        argv += ["--verify", "--", str(sig_file), str(sums_file)]
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=30)
+
     if proc.returncode != 0:
         raise Refused("VM_GPG_VERIFICATION_FAILED: detached signature did not verify against SHA256SUMS")
-    validsig = None
+
+    has_goodsig = False
+    matched_fpr = None
     for line in proc.stdout.splitlines():
-        if line.startswith("[GNUPG:] VALIDSIG "):
+        if line.startswith("[GNUPG:] GOODSIG "):
+            has_goodsig = True
+        elif line.startswith("[GNUPG:] VALIDSIG "):
             parts = line.split()
+            # parts[2] is the signing (sub)key fingerprint; parts[11], if present, is the primary key fingerprint.
+            candidates = []
             if len(parts) >= 3:
-                validsig = parts[2]
+                candidates.append(parts[2].upper())
+            if len(parts) >= 12:
+                candidates.append(parts[11].upper())
+            if expected in candidates:
+                matched_fpr = expected
                 break
-    if not validsig:
-        raise Refused("VM_GPG_VERIFICATION_FAILED: gpg did not report VALIDSIG")
-    return validsig
+    if not has_goodsig:
+        raise Refused("VM_GPG_VERIFICATION_FAILED: gpg did not report GOODSIG")
+    if matched_fpr is None:
+        raise Refused("VM_GPG_FINGERPRINT_MISMATCH: signer fingerprint does not match --gpg-fingerprint")
+    return matched_fpr
+
+
+def verify_gpg_signature(
+    sums_path: Path,
+    sig_path: Path,
+    expected_fingerprint: str,
+    *,
+    keyring_path: Path | None = None,
+) -> tuple[str, bytes]:
+    sums_bytes = _read_regular_file(sums_path, MAX_SUMS_BYTES, "VM_SHA256SUMS_INVALID")
+    sig_bytes = _read_regular_file(sig_path, MAX_SIG_BYTES, "VM_GPG_SIGNATURE_INVALID")
+    keyring_bytes = (
+        _read_regular_file(keyring_path, MAX_KEYRING_BYTES, "VM_GPG_KEYRING_INVALID")
+        if keyring_path is not None else None
+    )
+    fpr = verify_gpg_bytes(sums_bytes, sig_bytes, expected_fingerprint, keyring_bytes=keyring_bytes)
+    return fpr, sums_bytes
 
 
 def _load_template(profile_name: str, template_dir: Path | None = None) -> str:
@@ -145,32 +227,52 @@ def vm_status(home: Path) -> dict:
     exists = os.path.lexists(home)
     is_symlink = home.is_symlink() if exists else False
     private_ok = False
-    if exists and not is_symlink:
-        st = home.lstat()
-        private_ok = stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and (st.st_mode & 0o077) == 0
-
-    interrupted = os.path.lexists(home / "interrupted") if exists else False
-    instance_dir = home / INSTANCE
-    instance_exists = instance_dir.is_dir() and not instance_dir.is_symlink() if exists else False
-
+    interrupted = False
+    instance_exists = False
     config_valid = None
     profile_kind = None
     host_loopback = None
     config_error = None
-    config_file = instance_dir / "lima.yaml"
-    if instance_exists and config_file.is_file() and not config_file.is_symlink():
+
+    if exists and not is_symlink:
         try:
-            doc = validate_profile(config_file.read_bytes())
-            config_valid = True
-            profile_kind = "rosetta" if "rosetta" in doc else "standard"
-            host_loopback = False if "networkOpts" in doc else None
-        except Refused as error:
-            config_valid = False
-            config_error = str(error)
+            with private_dir(home) as home_fd:
+                private_ok = True
+                try:
+                    os.lstat("interrupted", dir_fd=home_fd)
+                    interrupted = True
+                except FileNotFoundError:
+                    interrupted = False
+                try:
+                    inst_fd = os.open(INSTANCE, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=home_fd)
+                except OSError:
+                    instance_exists = False
+                else:
+                    try:
+                        inst_stat = os.fstat(inst_fd)
+                        instance_exists = inst_stat.st_uid == os.getuid()
+                        if instance_exists:
+                            try:
+                                config_data = read_at(inst_fd, "lima.yaml", 32769)
+                            except (FileNotFoundError, OSError):
+                                config_data = None
+                            if config_data is not None:
+                                try:
+                                    doc = validate_profile(config_data)
+                                    config_valid = True
+                                    profile_kind = "rosetta" if "rosetta" in doc else "standard"
+                                    host_loopback = False if "networkOpts" in doc else None
+                                except Refused as error:
+                                    config_valid = False
+                                    config_error = str(error)
+                    finally:
+                        os.close(inst_fd)
+        except Refused:
+            private_ok = False
 
     limactl = shutil.which("limactl")
     limactl_status = "Unavailable"
-    if limactl and exists and not is_symlink:
+    if limactl and private_ok:
         env = {"HOME": str(Path.home()), "LIMA_HOME": str(home), "PATH": os.environ.get("PATH", PATH), "LC_ALL": "C"}
         proc = subprocess.run(
             [limactl, "list", "--format", "{{.Status}}", INSTANCE],
@@ -181,8 +283,8 @@ def vm_status(home: Path) -> dict:
 
     if interrupted:
         next_step = "VM marked interrupted; stop, delete, and recreate the dedicated instance before clearing the marker."
-    elif not exists or not instance_exists:
-        next_step = f"Run `lirci --lima-home {home} vm init --from-ubuntu-sums SHA256SUMS --release-dir releases/noble/release-YYYYMMDD --start`."
+    elif not exists or (private_ok and not instance_exists):
+        next_step = f"Run `lirci --lima-home {home} vm init --from-ubuntu-sums SHA256SUMS --verify-gpg SHA256SUMS.gpg --gpg-fingerprint <40-HEX> --release-dir releases/noble/release-YYYYMMDD --start`."
     elif not private_ok:
         next_step = f"Fix permissions: `chmod 700 {home}`."
     elif config_valid is False:
@@ -215,16 +317,26 @@ def vm_init(args) -> tuple[dict, int]:
     home = _resolve_lima_home(args)
     gpg_fingerprint = None
     verify_gpg = getattr(args, "verify_gpg", None)
+    expected_fpr = getattr(args, "gpg_fingerprint", None)
+    gpg_keyring = getattr(args, "gpg_keyring", None)
     if args.from_ubuntu_sums is not None:
         if not args.release_dir:
             raise Refused("VM_RELEASE_DIR_REQUIRED: pass --release-dir with --from-ubuntu-sums")
         if args.image_path or args.image_sha256:
             raise Refused("VM_IMAGE_CONFLICT: use either --from-ubuntu-sums or --image-path/--image-sha256")
         if verify_gpg is not None:
-            gpg_fingerprint = verify_gpg_signature(args.from_ubuntu_sums, verify_gpg)
-        image_path, image_sha256 = parse_ubuntu_sha256sums(args.from_ubuntu_sums, args.release_dir)
+            if not expected_fpr:
+                raise Refused("VM_GPG_FINGERPRINT_REQUIRED: pass --gpg-fingerprint <40-hex> with --verify-gpg")
+            gpg_fingerprint, sums_bytes = verify_gpg_signature(
+                args.from_ubuntu_sums, verify_gpg, expected_fpr, keyring_path=gpg_keyring
+            )
+            image_path, image_sha256 = parse_ubuntu_sha256sums_bytes(sums_bytes, args.release_dir)
+        else:
+            if expected_fpr or gpg_keyring is not None:
+                raise Refused("VM_GPG_SIG_REQUIRED: pass --verify-gpg with --gpg-fingerprint/--gpg-keyring")
+            image_path, image_sha256 = parse_ubuntu_sha256sums(args.from_ubuntu_sums, args.release_dir)
     else:
-        if verify_gpg is not None:
+        if verify_gpg is not None or expected_fpr or gpg_keyring is not None:
             raise Refused("VM_GPG_REQUIRES_SUMS: pass --from-ubuntu-sums with --verify-gpg")
         if not args.image_path or not args.image_sha256:
             raise Refused("VM_IMAGE_REQUIRED: pass --image-path and --image-sha256, or --from-ubuntu-sums and --release-dir")
@@ -244,7 +356,7 @@ def vm_init(args) -> tuple[dict, int]:
         "gpg_verified_by_lirci": gpg_fingerprint is not None,
         "gpg_signer_fingerprint": gpg_fingerprint,
         "checksum_notice": (
-            "Detached GPG signature verified by LIRCI; confirm signer fingerprint matches Canonical's published Cloud Image Builder key."
+            f"Detached GPG signature verified against pinned fingerprint {gpg_fingerprint}."
             if gpg_fingerprint is not None
             else "SHA-256 was not GPG-verified by LIRCI; ensure SHA256SUMS was verified against Canonical's signing key before trusting this image."
         ),
@@ -264,15 +376,18 @@ def vm_init(args) -> tuple[dict, int]:
             "config_yaml": rendered.decode("utf-8"),
         }, 0
 
-    if os.path.lexists(home):
-        raise Refused("VM_HOME_EXISTS: choose a new private --lima-home directory")
-
     os.umask(0o077)
-    home.mkdir(mode=0o700, parents=False)
-    config_file = home / f"{INSTANCE}.yaml"
-    fd = os.open(config_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode=0o600)
-    with os.fdopen(fd, "wb") as stream:
-        stream.write(rendered)
+    try:
+        home.mkdir(mode=0o700, parents=False)
+    except FileExistsError as error:
+        raise Refused("VM_HOME_EXISTS: choose a new private --lima-home directory") from error
+
+    config_name = f"{INSTANCE}.yaml"
+    config_file = home / config_name
+    with private_dir(home) as home_fd:
+        fd = os.open(config_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode=0o600, dir_fd=home_fd)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(rendered)
 
     started = False
     if args.start:

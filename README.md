@@ -54,7 +54,7 @@ printf 'Receipt directory: %s\n' "$receipt_root/run"
 
 All five jobs should pass, including the PostgreSQL query and both AMD64 build-and-run jobs. The receipt directory contains `results.json` and per-job logs. Try the [resume example](docs/getting-started.md#resume-an-expected-failure) to see how LIRCI reuses four successful jobs after a synthetic failure.
 
-Use a new private output directory on every attempt. Exit code 0 indicates success, 1 indicates an unsuccessful workload or partial receipt, and 2 indicates a refusal or infrastructure failure.
+Use a new private output directory on every attempt. Exit code 0 indicates success, 1 indicates an unsuccessful workload or partial receipt, and 2 indicates a refusal or infrastructure failure. Upgrading LIRCI changes `runner_sha256`, so start a fresh run and update `execution.runner_sha256` in attestation policies after upgrading; existing Lima VM `backend_sha256` fingerprints remain compatible across unchanged VM configurations.
 
 ## Install from source
 

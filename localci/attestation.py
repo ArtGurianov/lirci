@@ -18,7 +18,7 @@ from .backend import workload
 from .intent import insert_intent, issue, read_intent, transaction
 from .model import HEX256, Plan, Refused, canonical, digest, exact_plan_id
 from .policy import load_candidate, load_policy, matches, require, require_external_inputs, verify_identity, verify_plan
-from .receipt import ATTEMPT, verify
+from .receipt import ATTEMPT, load_unique, private_dir, read_at, verify
 from .scheduler import schedule
 from .source import git, git_env, prove, runner_digest, snapshot, workflow_bytes
 from .workflow import parse
@@ -125,7 +125,7 @@ class SealedPlan:
 
 
 @contextmanager
-def prepared_sealed(repo, policy, candidate):
+def prepared_sealed(repo, policy, candidate, *, bundle=True):
     if "compat" not in policy:
         with prepared(repo, policy, candidate) as (plan, identity, source):
             yield SealedPlan(plan, identity, source)
@@ -139,11 +139,14 @@ def prepared_sealed(repo, policy, candidate):
     require(policy["resume"]["inputs"].keys() <= set(compiled["reuse"]), "POLICY_COMPAT_REUSE_NOT_APPROVED")
     for path, checksum in policy["protected_paths"].items():
         entry = subprocess.check_output(git(repo, "ls-tree", "-z", checkout, "--", path),
-                                        env=git_env(), timeout=12)
+                                        env=git_env(), timeout=12, stderr=subprocess.PIPE)
         mode, _, _ = entry.partition(b" ")
         require(mode in {b"100644", b"100755"}, "POLICY_PROTECTED_PATH_MISMATCH")
         require(digest(compat_cli.git_read(repo, checkout, path, limit=8 << 20, allow_empty=True)) == checksum,
                 "POLICY_PROTECTED_PATH_MISMATCH")
+    if not bundle:
+        yield SealedPlan(plan, identity, None, compiled, profile)
+        return
     with git_bundle(repo, checkout) as source:
         yield SealedPlan(plan, identity, source, compiled, profile)
 
@@ -248,20 +251,19 @@ def _read_generation_readonly(backend):
     home = getattr(backend, "home", None)
     if home is None:
         return None
-    path = Path(home) / "resume-generation.json"
-    if not path.is_file() or path.is_symlink():
-        return None
     try:
-        data = json.loads(path.read_bytes())
-    except (OSError, ValueError):
+        with private_dir(Path(home)) as directory:
+            data = load_unique(read_at(directory, "resume-generation.json", 4096))
+    except (FileNotFoundError, Refused, OSError, ValueError):
         return None
-    if type(data) is dict and {"id", "closed", "runtime"} <= data.keys():
+    if (type(data) is dict and data.keys() == {"disk", "boot", "runtime", "id", "closed"}
+            and type(data["closed"]) is bool):
         return data
     return None
 
 
 def preflight(args, policy, context, backend_factory, clock):
-    """Read-only readiness check before attest run/resume; never mutates state or VM."""
+    """Read-only advisory readiness check before attest run/resume; never mutates state or VM."""
     now = clock()
     blockers = []
     warnings = []
@@ -269,8 +271,12 @@ def preflight(args, policy, context, backend_factory, clock):
     if parent_sha is not None and not matches(HEX256, parent_sha):
         raise Refused("INVALID_PARENT_RECEIPT_SHA256")
 
+    # Always validate controller state directory permissions up front (matches intent.transaction).
+    with private_dir(args.state):
+        pass
+
     if policy["schema"] == 2:
-        cm = prepared_sealed(args.repo, policy, context["candidate"])
+        cm = prepared_sealed(args.repo, policy, context["candidate"], bundle=False)
     else:
         @contextmanager
         def _v1():
@@ -289,26 +295,37 @@ def preflight(args, policy, context, backend_factory, clock):
         elif unconfigured:
             warnings.append("PARTIAL_RESUME_INPUTS: some adapter-reusable jobs are omitted from policy.resume.inputs")
 
+        offline = bool(getattr(args, "offline", False))
         vm_info = {"checked": False}
         live_generation = None
-        if not getattr(args, "offline", False):
+        if not offline:
             try:
                 backend = backend_factory()
                 doctor = backend.verify()
                 fingerprint_match = backend.fingerprint == identity["backend_sha256"]
                 gen = _read_generation_readonly(backend)
-                live_generation = gen["id"] if gen and not gen.get("closed") and gen.get("runtime") == backend.fingerprint else None
+                live_disk_boot = None
+                if hasattr(backend, "_generation_identity"):
+                    live_disk_boot = backend._generation_identity()
+                gen_closed = bool(gen and gen["closed"])
+                gen_matches_live = False
+                if gen and not gen_closed and gen["runtime"] == backend.fingerprint:
+                    if live_disk_boot is None or (gen["disk"], gen["boot"]) == live_disk_boot:
+                        gen_matches_live = True
+                live_generation = gen["id"] if gen_matches_live else None
                 vm_info = {
                     "checked": True,
                     "backend_sha256": backend.fingerprint,
                     "backend_sha256_match": fingerprint_match,
                     "host_loopback": doctor.get("host_loopback"),
                     "amd64_binfmt": doctor.get("amd64_binfmt"),
-                    "generation_id": gen["id"] if gen else None,
-                    "generation_closed": gen["closed"] if gen else None,
+                    "generation_id": live_generation,
+                    "generation_closed": gen_closed if gen else None,
                 }
                 if not fingerprint_match:
                     blockers.append("POLICY_BACKEND_MISMATCH")
+                if gen_closed:
+                    blockers.append("LIMA_GENERATION_CLOSED")
                 if doctor.get("host_loopback") is not False:
                     warnings.append("HOST_LOOPBACK_NOT_DISABLED")
             except (Refused, OSError) as error:
@@ -328,51 +345,65 @@ def preflight(args, policy, context, backend_factory, clock):
                 parent_info["reason"] = "ATTESTED_RESUME_POLICY_REQUIRED"
                 blockers.append("ATTESTED_RESUME_POLICY_REQUIRED")
             else:
-                db_path = args.state / "intents.sqlite3"
-                if not db_path.is_file() or db_path.is_symlink():
-                    parent_info["status"] = "incompatible"
-                    parent_info["reason"] = "LEDGER_NOT_FOUND"
-                    blockers.append("LEDGER_NOT_FOUND")
-                else:
-                    try:
-                        info = db_path.lstat()
-                        require(
-                            stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
-                            and info.st_nlink == 1 and not (info.st_mode & 0o077),
-                            "UNSAFE_INTENT_LEDGER",
-                        )
-                        with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)) as db:
-                            db.execute("PRAGMA query_only = ON")
-                            db.row_factory = sqlite3.Row
-                            row = db.execute(
-                                "SELECT authorization FROM evidence_v2 WHERE sha = ?", (parent_sha,)
-                            ).fetchone()
-                            if row is None:
-                                raise Refused("EVIDENCE_SEAL_UNAVAILABLE_OR_SIZE_LIMIT")
-                            stored_auth = json.loads(row["authorization"])
-                            parent_gen = stored_auth["contract"]["generation"]
-                            if live_generation is not None and live_generation != parent_gen:
-                                raise Refused("EVIDENCE_GENERATION_MISMATCH")
-                            contract = evidence.contract_for(
-                                context, identity, live_generation or parent_gen, plan, policy, compiled
+                try:
+                    with private_dir(args.state) as state_fd:
+                        try:
+                            db_fd = os.open("intents.sqlite3", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=state_fd)
+                        except FileNotFoundError as error:
+                            raise Refused("LEDGER_NOT_FOUND") from error
+                        try:
+                            info = os.fstat(db_fd)
+                            require(
+                                stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                                and info.st_nlink == 1 and not (info.st_mode & 0o077),
+                                "UNSAFE_INTENT_LEDGER",
                             )
-                            parent = evidence.read_chain(db, parent_sha, contract, now, extra_depth=1)
-                            prev = evidence.reusable(db, parent, contract, now)
-                            reusable = sorted(prev[1].keys()) if prev else []
-                            reusable_set = set(reusable)
-                            parent_info = {
-                                "requested": parent_sha,
-                                "status": "compatible",
-                                "reason": None,
-                                "reusable_jobs": reusable,
-                                "execute_jobs": [j for j in all_jobs if j not in reusable_set],
-                            }
-                            if not reusable:
-                                warnings.append("PARENT_HAS_ZERO_REUSABLE_JOBS")
-                    except (Refused, sqlite3.Error, ValueError, KeyError) as error:
-                        parent_info["status"] = "incompatible"
-                        parent_info["reason"] = str(error)
-                        blockers.append(str(error))
+                            expected_id = (info.st_dev, info.st_ino)
+                        finally:
+                            os.close(db_fd)
+                        resolved_db = args.state.resolve() / "intents.sqlite3"
+                        with closing(sqlite3.connect(
+                            resolved_db.as_uri() + "?mode=ro", uri=True, isolation_level=None
+                        )) as db:
+                            post = resolved_db.lstat()
+                            require((post.st_dev, post.st_ino) == expected_id, "UNSAFE_INTENT_LEDGER")
+                            db.execute("PRAGMA query_only = ON")
+                            db.execute("BEGIN")
+                            db.row_factory = sqlite3.Row
+                            try:
+                                row = db.execute(
+                                    "SELECT authorization FROM evidence_v2 WHERE sha = ?", (parent_sha,)
+                                ).fetchone()
+                                if row is None:
+                                    raise Refused("EVIDENCE_SEAL_UNAVAILABLE_OR_SIZE_LIMIT")
+                                stored_auth = json.loads(row["authorization"])
+                                parent_gen = stored_auth["contract"]["generation"]
+                                if not offline:
+                                    if live_generation is None or live_generation != parent_gen:
+                                        raise Refused("EVIDENCE_GENERATION_MISMATCH")
+                                effective_gen = live_generation if not offline else parent_gen
+                                contract = evidence.contract_for(
+                                    context, identity, effective_gen, plan, policy, compiled
+                                )
+                                parent = evidence.read_chain(db, parent_sha, contract, now, extra_depth=1)
+                                prev = evidence.reusable(db, parent, contract, now)
+                                reusable = sorted(prev[1].keys()) if prev else []
+                                reusable_set = set(reusable)
+                                parent_info = {
+                                    "requested": parent_sha,
+                                    "status": "compatible",
+                                    "reason": None,
+                                    "reusable_jobs": reusable,
+                                    "execute_jobs": [j for j in all_jobs if j not in reusable_set],
+                                }
+                                if not reusable:
+                                    warnings.append("PARENT_HAS_ZERO_REUSABLE_JOBS")
+                            finally:
+                                db.execute("ROLLBACK")
+                except (Refused, sqlite3.Error, OSError, ValueError, KeyError) as error:
+                    parent_info["status"] = "incompatible"
+                    parent_info["reason"] = str(error)
+                    blockers.append(str(error))
 
     ready = not blockers
     report = {

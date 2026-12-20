@@ -146,32 +146,68 @@ class DoctorBinfmtAndOnboardingTests(unittest.TestCase):
             root = Path(directory)
             sums = root / "SHA256SUMS"
             sig = root / "SHA256SUMS.gpg"
+            keyring = root / "canonical.gpg"
             sums.write_text(("a" * 64) + " *ubuntu-24.04-server-cloudimg-arm64.img\n")
             sig.write_bytes(b"fake-sig")
+            keyring.write_bytes(b"fake-keyring")
+            pinned_fpr = "D2EB44626FDDC30B513D5BB71A5D6C4C7DB87C81"
             fake_ok = subprocess.CompletedProcess(
                 args=["gpg"], returncode=0,
-                stdout="[GNUPG:] VALIDSIG D2EB44626FDDC30B513D5BB71A5D6C4C7DB87C81 2026-04-01 1775000000 0 4 0 1 8 00 D2EB44626FDDC30B513D5BB71A5D6C4C7DB87C81\n",
+                stdout=(
+                    "[GNUPG:] GOODSIG 1A5D6C4C7DB87C81 Ubuntu Cloud Image Builder\n"
+                    f"[GNUPG:] VALIDSIG {pinned_fpr} 2026-04-01 1775000000 0 4 0 1 8 00 {pinned_fpr}\n"
+                ),
                 stderr="",
             )
             fake_bad = subprocess.CompletedProcess(args=["gpg"], returncode=1, stdout="", stderr="BADSIG")
+
+            # Missing --gpg-fingerprint with --verify-gpg must fail closed!
+            err = io.StringIO()
+            with patch("sys.stderr", err):
+                code = main([
+                    "vm", "init", "--dry-run", "--from-ubuntu-sums", str(sums),
+                    "--verify-gpg", str(sig), "--release-dir", "releases/noble/release-20260401",
+                ])
+            self.assertEqual(code, 2)
+            self.assertIn("VM_GPG_FINGERPRINT_REQUIRED", err.getvalue())
+
+            # Matching pinned fingerprint + isolated keyring succeeds and passes hardened gpg flags.
+            seen_argv = []
+
+            def fake_run(argv, **kwargs):
+                seen_argv.append(argv)
+                return fake_ok
+
             with patch("localci.onboarding.shutil.which", return_value="/usr/bin/gpg"), \
-                 patch("localci.onboarding.subprocess.run", return_value=fake_ok):
+                 patch("localci.onboarding.subprocess.run", side_effect=fake_run):
                 buf = io.StringIO()
                 with patch("sys.stdout", buf):
                     code = main([
                         "vm", "init", "--dry-run", "--from-ubuntu-sums", str(sums),
-                        "--verify-gpg", str(sig), "--release-dir", "releases/noble/release-20260401",
+                        "--verify-gpg", str(sig), "--gpg-fingerprint", pinned_fpr.lower(),
+                        "--gpg-keyring", str(keyring), "--release-dir", "releases/noble/release-20260401",
                     ])
                 self.assertEqual(code, 0)
                 out = json.loads(buf.getvalue())
                 self.assertTrue(out["gpg_verified_by_lirci"])
-                self.assertEqual(out["gpg_signer_fingerprint"], "D2EB44626FDDC30B513D5BB71A5D6C4C7DB87C81")
+                self.assertEqual(out["gpg_signer_fingerprint"], pinned_fpr)
+                self.assertIn("--no-options", seen_argv[0])
+                self.assertIn("--no-auto-key-retrieve", seen_argv[0])
+                self.assertIn("--no-default-keyring", seen_argv[0])
+                self.assertIn("--", seen_argv[0])
+
+            # Mismatched fingerprint is refused BEFORE VM init!
+            with patch("localci.onboarding.shutil.which", return_value="/usr/bin/gpg"), \
+                 patch("localci.onboarding.subprocess.run", return_value=fake_ok):
+                with self.assertRaises(Refused) as m_err:
+                    onboarding.verify_gpg_signature(sums, sig, "0" * 40)
+                self.assertIn("VM_GPG_FINGERPRINT_MISMATCH", str(m_err.exception))
 
             with patch("localci.onboarding.shutil.which", return_value="/usr/bin/gpg"), \
                  patch("localci.onboarding.subprocess.run", return_value=fake_bad):
-                with self.assertRaises(Refused) as err:
-                    onboarding.verify_gpg_signature(sums, sig)
-                self.assertIn("VM_GPG_VERIFICATION_FAILED", str(err.exception))
+                with self.assertRaises(Refused) as err_bad:
+                    onboarding.verify_gpg_signature(sums, sig, pinned_fpr)
+                self.assertIn("VM_GPG_VERIFICATION_FAILED", str(err_bad.exception))
 
 
 class AttestPreflightTests(unittest.TestCase):
@@ -312,9 +348,11 @@ class AttestPreflightTests(unittest.TestCase):
         with closing(sqlite3.connect(self.state / "intents.sqlite3")) as db:
             before_count = db.execute("SELECT COUNT(*) FROM intents_v1").fetchone()[0]
 
-        (self.vm_home / "resume-generation.json").write_text(json.dumps({
+        gen_path = self.vm_home / "resume-generation.json"
+        gen_path.write_text(json.dumps({
             "id": "gen-1", "closed": False, "runtime": "b" * 64, "disk": [1, 2, 3], "boot": "boot-1"
         }))
+        gen_path.chmod(0o600)
         buf = io.StringIO()
         with patch("sys.stdout", buf), patch("localci.attestation.time", return_value=1_800_000_050):
             pf_code = main([
@@ -367,7 +405,42 @@ class AttestPreflightTests(unittest.TestCase):
         self.assertNotIn("producer", called_jobs)
         self.assertIn("consumer", called_jobs)
 
-        # 3. Mismatched backend fingerprint blocks preflight with exit 1.
+        # 3. Closed generation blocks preflight with LIMA_GENERATION_CLOSED + EVIDENCE_GENERATION_MISMATCH.
+        gen_path.write_text(json.dumps({
+            "id": "gen-1", "closed": True, "runtime": "b" * 64, "disk": [1, 2, 3], "boot": "boot-1"
+        }))
+        gen_path.chmod(0o600)
+        buf = io.StringIO()
+        with patch("sys.stdout", buf), patch("localci.attestation.time", return_value=1_800_000_050):
+            closed_code = main([
+                "attest", "preflight", "--repo", str(self.repo),
+                "--policy", str(policy_path), "--candidate", str(candidate_path),
+                "--state", str(self.state), "--parent", parent_sha,
+            ], backend_factory=FakeBackend)
+        self.assertEqual(closed_code, 1)
+        closed_pf = json.loads(buf.getvalue())
+        self.assertFalse(closed_pf["ready"])
+        self.assertIn("LIMA_GENERATION_CLOSED", closed_pf["blockers"])
+        self.assertEqual(closed_pf["parent"]["status"], "incompatible")
+        self.assertEqual(closed_pf["parent"]["reason"], "EVIDENCE_GENERATION_MISMATCH")
+
+        # Restore open generation and test relative --state path!
+        gen_path = self.vm_home / "resume-generation.json"
+        gen_path.write_text(json.dumps({
+            "id": "gen-1", "closed": False, "runtime": "b" * 64, "disk": [1, 2, 3], "boot": "boot-1"
+        }))
+        gen_path.chmod(0o600)
+        rel_state = os.path.relpath(self.state, os.getcwd())
+        buf = io.StringIO()
+        with patch("sys.stdout", buf), patch("localci.attestation.time", return_value=1_800_000_050):
+            rel_code = main([
+                "attest", "preflight", "--repo", str(self.repo),
+                "--policy", str(policy_path), "--candidate", str(candidate_path),
+                "--state", rel_state, "--parent", parent_sha,
+            ], backend_factory=FakeBackend)
+        self.assertEqual(rel_code, 0)
+
+        # 4. Mismatched backend fingerprint blocks preflight with exit 1.
         bad_policy, _ = self._write_inputs(reuse_inputs={"producer": ["workflow.yml"]}, backend_sha="c" * 64)
         buf = io.StringIO()
         with patch("sys.stdout", buf), patch("localci.attestation.time", return_value=1_800_000_050):
