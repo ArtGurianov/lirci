@@ -37,7 +37,7 @@ lirci attest preflight \
   [--parent SHA256] [--offline]
 ```
 
-`attest preflight` never allocates a RunIntent, never writes to `intents.sqlite3`, and never closes the VM's resume generation. It validates the candidate (`head_sha`, `base_sha`, staleness), workflow plan, protected paths, and live Lima VM state (`amd64_binfmt`, `host_loopback`, `backend_sha256`, and recovery generation unless `--offline` is passed). It also warns if the adapter declares reusable jobs that are missing from `resume.inputs` (`EMPTY_RESUME_INPUTS` or `PARTIAL_RESUME_INPUTS`), and when `--parent SHA256` is supplied it opens the SQLite ledger in read-only mode to report the exact `reusable_jobs` and `execute_jobs` before you commit to a run. Exit code `0` means `ready: true`; exit code `1` reports blockers in JSON.
+`attest preflight` is **advisory only** (`"advisory_only": true`): it is a point-in-time forecast, not authorization for a subsequent run. It never allocates a RunIntent, never writes to `intents.sqlite3` (opened read-only with `PRAGMA query_only = ON` on LIRCI's rollback-journal ledger), and never closes the VM's resume generation. It validates the candidate (`head_sha`, `base_sha`, staleness), workflow plan, protected paths, and live Lima VM state (`amd64_binfmt`, `host_loopback`, `backend_sha256`, and recovery generation unless `--offline` is passed). It also warns if the adapter declares reusable jobs that are missing from `resume.inputs` (`EMPTY_RESUME_INPUTS` or `PARTIAL_RESUME_INPUTS`), and when `--parent SHA256` is supplied it reports the exact `reusable_jobs` and `execute_jobs` before you commit to a run. Exit code `0` means `ready: true`; exit code `1` reports blockers in JSON.
 
 ## Run, resume and verify
 

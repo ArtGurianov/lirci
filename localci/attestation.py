@@ -3,8 +3,10 @@
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 import json
+import os
 from pathlib import Path
 import sqlite3
+import stat
 import subprocess
 from types import SimpleNamespace
 from time import time
@@ -333,7 +335,14 @@ def preflight(args, policy, context, backend_factory, clock):
                     blockers.append("LEDGER_NOT_FOUND")
                 else:
                     try:
+                        info = db_path.lstat()
+                        require(
+                            stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                            and info.st_nlink == 1 and not (info.st_mode & 0o077),
+                            "UNSAFE_INTENT_LEDGER",
+                        )
                         with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)) as db:
+                            db.execute("PRAGMA query_only = ON")
                             db.row_factory = sqlite3.Row
                             row = db.execute(
                                 "SELECT authorization FROM evidence_v2 WHERE sha = ?", (parent_sha,)
@@ -368,6 +377,7 @@ def preflight(args, policy, context, backend_factory, clock):
     ready = not blockers
     report = {
         "schema": policy["schema"],
+        "advisory_only": True,
         "ready": ready,
         "blockers": blockers,
         "warnings": warnings,

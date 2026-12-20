@@ -1,13 +1,15 @@
 # LIRCI MCP Server (AI Coding Agents)
 
-`lirci mcp` runs a stdlib-only JSON-RPC 2.0 Model Context Protocol (MCP) server over stdio so AI coding agents (Claude Code, Cursor, Codex, Antigravity, etc.) can plan selective `--job` Review subgraphs, inspect verified receipts, read bounded failure logs, run read-only `attest preflight`, and — when explicitly permitted — execute or resume diagnostic `compat` runs.
+`lirci mcp` runs a stdlib-only JSON-RPC 2.0 Model Context Protocol (MCP) server over stdio so AI coding agents (Claude Code, Cursor, Codex, OpenCode, Antigravity, etc.) can plan selective `--job` Review subgraphs, inspect verified receipts, read bounded failure logs, run read-only `attest preflight`, and — when explicitly permitted by the operator — execute or resume diagnostic `compat` runs.
 
 ## Security model
 
 - **Read-only by default.** Without `--allow-execution`, execution tools (`lirci_compat_run`, `lirci_compat_resume`) fail closed with `MCP_EXECUTION_DISABLED`.
-- **Two-key execution gate.** Running or resuming a diagnostic workflow via MCP requires BOTH starting the server with `--allow-execution` AND passing `"trusted_code": true` in the tool call.
-- **No attestation mutation or status publishing.** `attest run`, `attest resume`, `attest verify`, and `publish-check` are intentionally not exposed to AI agents. Agents can only call read-only `lirci_attest_preflight`.
-- **Bounded, integrity-checked logs.** `lirci_job_log` verifies the receipt via LIRCI's offline verifier before returning a bounded tail (default 120 lines / 16 KiB, max 500 lines / 64 KiB).
+- **Operator-controlled trust boundary.** Passing `"trusted_code": true` from a model is a call-contract check, **not** an independent operator confirmation. Real access control rests on the operator's server flags (`--allow-execution`, `--allowed-repo`, `--allowed-root`, `--execution-timeout`). MCP tool `annotations` are informational client hints and are not an access-control mechanism.
+- **Repository and path scoping.** Pass `--allowed-repo` (or `--default-repo`) and `--allowed-root` to confine tool calls to explicit local repositories and receipt/controller directories. Path traversal (`..`), NUL bytes, relative receipt/output/controller paths, and symlinks are always refused.
+- **No attestation mutation or status publishing.** `attest run`, `attest resume`, `attest verify`, and `publish-check` are intentionally not exposed to AI agents. Agents can only call read-only, advisory `lirci_attest_preflight`.
+- **Bounded, integrity-checked, secret-scrubbed logs.** `lirci_job_log` verifies the receipt via LIRCI's offline verifier before returning a bounded tail (default 120 lines / 16 KiB, max 500 lines / 64 KiB) with common token/private-key patterns scrubbed. Arbitrary log paths are rejected.
+- **Size and time limits.** Incoming JSON-RPC messages are capped at 1 MiB, tool responses at 256 KiB, and execution tools run in an isolated process group bounded by `--execution-timeout` (default 1800 s) with `SIGTERM` → `SIGKILL` cleanup on timeout or server shutdown.
 
 ## Client configuration
 
@@ -18,7 +20,12 @@ Read-only mode (recommended default):
   "mcpServers": {
     "lirci": {
       "command": "/opt/homebrew/bin/lirci",
-      "args": ["--lima-home", "/Users/you/.config/my-project-ci/lima", "mcp", "--default-repo", "/Users/you/Projects/my-project"]
+      "args": [
+        "--lima-home", "/Users/you/.config/my-project-ci/lima",
+        "mcp",
+        "--default-repo", "/Users/you/Projects/my-project",
+        "--allowed-root", "/Users/you/.config/my-project-ci"
+      ]
     }
   }
 }
@@ -31,7 +38,14 @@ Diagnostic execution mode (trusted local commits only):
   "mcpServers": {
     "lirci": {
       "command": "/opt/homebrew/bin/lirci",
-      "args": ["--lima-home", "/Users/you/.config/my-project-ci/lima", "mcp", "--allow-execution", "--default-repo", "/Users/you/Projects/my-project"]
+      "args": [
+        "--lima-home", "/Users/you/.config/my-project-ci/lima",
+        "mcp",
+        "--allow-execution",
+        "--default-repo", "/Users/you/Projects/my-project",
+        "--allowed-root", "/Users/you/.config/my-project-ci",
+        "--execution-timeout", "1800"
+      ]
     }
   }
 }
@@ -45,7 +59,7 @@ Diagnostic execution mode (trusted local commits only):
 | `lirci_config_show` | Read-only | Resolve `lirci.yml` manifest and profile from a reviewed launcher commit |
 | `lirci_compat_plan` | Read-only | Compile full or selective (`jobs: [...]`) workflow graph and return `plan_sha256` |
 | `lirci_compat_inspect` | Read-only | Verify a Review receipt and return per-job status, timings, reuse provenance, and failed steps |
-| `lirci_job_log` | Read-only | Read a verified, bounded log tail for one job from a Review receipt |
-| `lirci_attest_preflight` | Read-only | Inspect VM readiness, policy/plan match, unconfigured adapter reuse warnings, and parent resume eligibility |
+| `lirci_job_log` | Read-only | Read a verified, bounded, secret-scrubbed log tail for one job from a Review receipt |
+| `lirci_attest_preflight` | Read-only | Advisory preflight: VM readiness, policy/plan match, unconfigured adapter reuse warnings, and parent resume eligibility |
 | `lirci_compat_run` | Requires `--allow-execution` | Run diagnostic full or selective `compat run` into a new private `--out` directory |
 | `lirci_compat_resume` | Requires `--allow-execution` | Resume a failed diagnostic `compat` receipt on the exact same commit and selection |

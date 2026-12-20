@@ -116,7 +116,8 @@ class DoctorBinfmtAndOnboardingTests(unittest.TestCase):
             cfg = Path(created["config_file"])
             self.assertEqual(cfg.stat().st_mode & 0o777, 0o600)
 
-            # Second init on the same directory must refuse cleanly.
+            # Second init on the same directory must refuse cleanly and leave existing config intact.
+            existing_bytes = cfg.read_bytes()
             err = io.StringIO()
             with patch("sys.stderr", err):
                 code = main([
@@ -126,12 +127,51 @@ class DoctorBinfmtAndOnboardingTests(unittest.TestCase):
                 ])
             self.assertEqual(code, 2)
             self.assertIn("VM_HOME_EXISTS", err.getvalue())
+            self.assertEqual(cfg.read_bytes(), existing_bytes)
 
             # Status reports interrupted marker when present.
             (home / "interrupted").write_text("dirty\n")
             status = onboarding.vm_status(home)
             self.assertTrue(status["interrupted_marker"])
             self.assertIn("interrupted", status["next_step"])
+
+    def test_packaged_vm_templates_match_repo_templates_and_gpg_verify(self):
+        from importlib import resources as importlib_resources
+        for name in ("lima.yaml.in", "lima-rosetta.yaml.in"):
+            repo_bytes = (Path("vm") / name).read_bytes()
+            pkg_bytes = importlib_resources.files("localci.vm_templates").joinpath(name).read_bytes()
+            self.assertEqual(repo_bytes, pkg_bytes, f"packaged template {name} drifted from vm/{name}")
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            sums = root / "SHA256SUMS"
+            sig = root / "SHA256SUMS.gpg"
+            sums.write_text(("a" * 64) + " *ubuntu-24.04-server-cloudimg-arm64.img\n")
+            sig.write_bytes(b"fake-sig")
+            fake_ok = subprocess.CompletedProcess(
+                args=["gpg"], returncode=0,
+                stdout="[GNUPG:] VALIDSIG D2EB44626FDDC30B513D5BB71A5D6C4C7DB87C81 2026-04-01 1775000000 0 4 0 1 8 00 D2EB44626FDDC30B513D5BB71A5D6C4C7DB87C81\n",
+                stderr="",
+            )
+            fake_bad = subprocess.CompletedProcess(args=["gpg"], returncode=1, stdout="", stderr="BADSIG")
+            with patch("localci.onboarding.shutil.which", return_value="/usr/bin/gpg"), \
+                 patch("localci.onboarding.subprocess.run", return_value=fake_ok):
+                buf = io.StringIO()
+                with patch("sys.stdout", buf):
+                    code = main([
+                        "vm", "init", "--dry-run", "--from-ubuntu-sums", str(sums),
+                        "--verify-gpg", str(sig), "--release-dir", "releases/noble/release-20260401",
+                    ])
+                self.assertEqual(code, 0)
+                out = json.loads(buf.getvalue())
+                self.assertTrue(out["gpg_verified_by_lirci"])
+                self.assertEqual(out["gpg_signer_fingerprint"], "D2EB44626FDDC30B513D5BB71A5D6C4C7DB87C81")
+
+            with patch("localci.onboarding.shutil.which", return_value="/usr/bin/gpg"), \
+                 patch("localci.onboarding.subprocess.run", return_value=fake_bad):
+                with self.assertRaises(Refused) as err:
+                    onboarding.verify_gpg_signature(sums, sig)
+                self.assertIn("VM_GPG_VERIFICATION_FAILED", str(err.exception))
 
 
 class AttestPreflightTests(unittest.TestCase):
@@ -260,7 +300,15 @@ class AttestPreflightTests(unittest.TestCase):
         self.assertEqual(run_code, 1)
         parent_sha = json.loads(buf.getvalue())["receipt_sha256"]
 
-        # Record row count in intents_v1 before preflight to guarantee zero writes.
+        # Record full state directory snapshot & intents_v1 count before preflight to guarantee zero side effects.
+        def state_snapshot():
+            entries = {}
+            for p in sorted(self.state.iterdir()):
+                st = p.lstat()
+                entries[p.name] = (st.st_ino, st.st_size, st.st_mtime_ns)
+            return entries
+
+        before_files = state_snapshot()
         with closing(sqlite3.connect(self.state / "intents.sqlite3")) as db:
             before_count = db.execute("SELECT COUNT(*) FROM intents_v1").fetchone()[0]
 
@@ -276,15 +324,48 @@ class AttestPreflightTests(unittest.TestCase):
             ], backend_factory=FakeBackend)
         self.assertEqual(pf_code, 0)
         pf = json.loads(buf.getvalue())
+        self.assertTrue(pf["advisory_only"])
         self.assertTrue(pf["ready"])
         self.assertEqual(pf["parent"]["status"], "compatible")
         self.assertEqual(pf["parent"]["reusable_jobs"], ["producer"])
         self.assertEqual(pf["parent"]["execute_jobs"], ["optional", "consumer"])
         self.assertEqual(pf["vm"]["amd64_binfmt"], "rosetta")
 
+        # Zero filesystem side effects (no -wal/-shm files, unchanged mtime/size/inode, unchanged row count).
+        self.assertEqual(before_files, state_snapshot())
+        self.assertFalse((self.state / "intents.sqlite3-wal").exists())
+        self.assertFalse((self.state / "intents.sqlite3-shm").exists())
         with closing(sqlite3.connect(self.state / "intents.sqlite3")) as db:
             after_count = db.execute("SELECT COUNT(*) FROM intents_v1").fetchone()[0]
         self.assertEqual(before_count, after_count)
+
+        # Preflight parity: actual attest resume executes the exact predicted jobs and reuses producer!
+        called_jobs = []
+
+        class PassingRuntime(Runtime):
+            def run_case(self, spec, attempt, blobs, inputs):
+                called_jobs.append(spec["node"]["id"])
+                return super().run_case(spec, attempt, blobs, inputs)
+
+        buf = io.StringIO()
+        with (patch("sys.stdout", buf),
+              patch("localci.attestation.Runtime", PassingRuntime),
+              patch("localci.attestation.time", return_value=1_800_000_060)):
+            resume_code = main([
+                "attest", "resume", "--repo", str(self.repo),
+                "--policy", str(policy_path), "--candidate", str(candidate_path),
+                "--state", str(self.state), "--parent", parent_sha, "--trusted-code",
+            ], backend_factory=FakeBackend)
+        self.assertEqual(resume_code, 0)
+        resumed = json.loads(buf.getvalue())
+        self.assertEqual(resumed["provenance"]["reused"], sorted(pf["parent"]["reusable_jobs"]))
+        self.assertEqual(
+            sorted(set(pf["jobs"]) - set(resumed["provenance"]["reused"])),
+            sorted(pf["parent"]["execute_jobs"]),
+        )
+        self.assertEqual(resumed["provenance"]["executed"], ["consumer"])
+        self.assertNotIn("producer", called_jobs)
+        self.assertIn("consumer", called_jobs)
 
         # 3. Mismatched backend fingerprint blocks preflight with exit 1.
         bad_policy, _ = self._write_inputs(reuse_inputs={"producer": ["workflow.yml"]}, backend_sha="c" * 64)

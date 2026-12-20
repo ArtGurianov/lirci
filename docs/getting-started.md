@@ -10,17 +10,18 @@ Use the versioned relative image path and exact 64-character SHA-256 from the si
 
 ### Guided setup with `lirci vm init`
 
-After verifying Canonical's `SHA256SUMS` and `SHA256SUMS.gpg`, let `lirci vm init` extract the ARM64 image digest, render and validate the template against LIRCI's strict VM profile checks, create `~/.local-ci-runner-lima` (`0700`), write `local-ci-v01.yaml` (`0600`), and optionally start the VM:
+After obtaining `SHA256SUMS` and its detached signature `SHA256SUMS.gpg` from Canonical, let `lirci vm init` verify the GPG signature (via `--verify-gpg`), extract the ARM64 image digest, render and validate the template against LIRCI's strict VM profile checks, create `~/.local-ci-runner-lima` (`0700`), write `local-ci-v01.yaml` (`0600`), and optionally start the VM:
 
 ```sh
 lirci vm init \
   --profile rosetta \
-  --from-ubuntu-sums /path/to/verified/SHA256SUMS \
+  --from-ubuntu-sums /path/to/SHA256SUMS \
+  --verify-gpg /path/to/SHA256SUMS.gpg \
   --release-dir releases/noble/release-YYYYMMDD \
   --start
 ```
 
-Use `--profile standard` instead of `rosetta` for QEMU-only emulation, or pass `--image-path` and `--image-sha256` directly instead of `--from-ubuntu-sums`. Add `--dry-run` to preview and validate the rendered YAML without writing files. Check VM configuration and readiness at any time with:
+Confirm that the reported `gpg_signer_fingerprint` matches Canonical's published Ubuntu Cloud Image Builder signing key. `lirci vm init` refuses to overwrite an existing `--lima-home` (`VM_HOME_EXISTS`), so existing project VMs cannot be modified accidentally. Use `--profile standard` instead of `rosetta` for QEMU-only emulation, or pass `--image-path` and `--image-sha256` directly after manual verification. Add `--dry-run` to preview and validate the rendered YAML without writing files. Check VM configuration and readiness at any time with:
 
 ```sh
 lirci vm status

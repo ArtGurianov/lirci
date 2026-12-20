@@ -16,8 +16,11 @@ dependencies = ["PyYAML==6.0.3"]
 lirci = "localci_command:main"
 
 [tool.setuptools]
-packages = ["localci"]
+packages = ["localci", "localci.vm_templates"]
 py-modules = ["localci_command"]
+
+[tool.setuptools.package-data]
+"localci.vm_templates" = ["*.yaml.in"]
 
 [tool.setuptools.dynamic]
 version = {attr = "localci.__version__"}

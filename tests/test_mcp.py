@@ -339,9 +339,122 @@ class MCPServerTests(unittest.TestCase):
             }])[0]["result"]
         self.assertFalse(res["isError"])
         data = res["structuredContent"]
+        self.assertTrue(data["advisory_only"])
         self.assertTrue(data["ready"])
         self.assertTrue(any("EMPTY_RESUME_INPUTS" in w for w in data["warnings"]))
         self.assertFalse((state / "intents.sqlite3").exists())
+
+    def test_security_allowlists_path_traversal_symlink_redaction_and_framing(self):
+        allowed_root = self.root / "allowed"
+        allowed_root.mkdir(mode=0o700)
+        outside = self.root / "outside"
+        outside.mkdir(mode=0o700)
+        other_repo = self.root / "other-repo"
+        other_repo.mkdir()
+        escaped_link = allowed_root / "escape"
+        escaped_link.symlink_to(outside)
+
+        server = MCPServer(
+            DoctorBackend,
+            allow_execution=True,
+            default_repo=self.repo,
+            allowed_repos=(self.repo,),
+            allowed_roots=(allowed_root,),
+        )
+        base_args = {"head": self.head, "base": self.base, "launcher": self.head, "manifest": "lirci.yml"}
+
+        # 1. Repo outside allowlist refused.
+        r1 = self.exchange(server, [{
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "lirci_compat_plan", "arguments": {**base_args, "repo": str(other_repo)}},
+        }])[0]["result"]
+        self.assertTrue(r1["isError"])
+        self.assertIn("MCP_REPO_NOT_ALLOWED", r1["structuredContent"]["error"])
+
+        # 2. Path traversal, relative path, outside root, symlink escape, and bad job_id all refused.
+        bad_calls = [
+            ("lirci_compat_inspect", {**base_args, "receipt": str(allowed_root / ".." / "outside")}, "MCP_PATH_TRAVERSAL_REFUSED"),
+            ("lirci_compat_inspect", {**base_args, "receipt": "relative/receipt"}, "MCP_ABSOLUTE_PATH_REQUIRED"),
+            ("lirci_compat_inspect", {**base_args, "receipt": str(outside)}, "MCP_PATH_OUTSIDE_ALLOWED_ROOT"),
+            ("lirci_compat_inspect", {**base_args, "receipt": str(escaped_link)}, "MCP_SYMLINK_REFUSED"),
+            ("lirci_compat_run", {**base_args, "out": str(escaped_link / "newrun"), "trusted_code": True}, "MCP_SYMLINK_REFUSED"),
+            ("lirci_compat_run", {**base_args, "out": str(outside / "newrun"), "trusted_code": True}, "MCP_PATH_OUTSIDE_ALLOWED_ROOT"),
+            ("lirci_job_log", {**base_args, "receipt": str(allowed_root), "job_id": "../secret"}, "MCP_INVALID_ARGUMENT"),
+        ]
+        for idx, (tool_name, tool_args, expected_err) in enumerate(bad_calls, start=10):
+            res = self.exchange(server, [{
+                "jsonrpc": "2.0", "id": idx, "method": "tools/call",
+                "params": {"name": tool_name, "arguments": tool_args},
+            }])[0]["result"]
+            self.assertTrue(res["isError"], f"{tool_name} {tool_args} should have failed")
+            self.assertIn(expected_err, res["structuredContent"]["error"])
+
+        # 3. Secret redaction in lirci_job_log and no env leak.
+        secret_token = "ghp_1234567890ABCDEFGHIJKLMNOPQRSTUV"
+        bearer_token = "Bearer supersecrettokenvalue123456"
+
+        class SecretLogRuntime(Runtime):
+            def run_case(self, spec, attempt, blobs, inputs):
+                if spec["node"]["id"] == "consumer":
+                    return (
+                        "fail", 1,
+                        f"leaked {secret_token}\nauth: {bearer_token}\nnormal failure line\n".encode(),
+                        10,
+                        {"job": "consumer", "status": "fail", "steps": [{"step": "run", "status": "fail"}],
+                         "outputs": {}, "artifacts": {}},
+                    )
+                return super().run_case(spec, attempt, blobs, inputs)
+
+        run_dir = allowed_root / "run-secret"
+        with patch("localci.compat_cli.Runtime", SecretLogRuntime), patch.dict("os.environ", {"GITHUB_TOKEN": "ghp_ENVSECRET99999999999999999999"}):
+            ran = self.exchange(server, [{
+                "jsonrpc": "2.0", "id": 30, "method": "tools/call",
+                "params": {"name": "lirci_compat_run", "arguments": {**base_args, "out": str(run_dir), "trusted_code": True}},
+            }])[0]["result"]
+            self.assertFalse(ran["isError"])
+            self.assertNotIn("ENVSECRET", json.dumps(ran))
+
+            log_res = self.exchange(server, [{
+                "jsonrpc": "2.0", "id": 31, "method": "tools/call",
+                "params": {"name": "lirci_job_log", "arguments": {**base_args, "receipt": str(run_dir), "job_id": "consumer"}},
+            }])[0]["result"]
+            self.assertFalse(log_res["isError"])
+            self.assertTrue(log_res["structuredContent"]["redacted"])
+            self.assertNotIn(secret_token, log_res["structuredContent"]["log_tail"])
+            self.assertNotIn(bearer_token, log_res["structuredContent"]["log_tail"])
+            self.assertIn("[REDACTED]", log_res["structuredContent"]["log_tail"])
+            self.assertIn("normal failure line", log_res["structuredContent"]["log_tail"])
+
+        # 4. Oversized request rejected cleanly (-32600) and stream recovers for next call.
+        huge = '{"jsonrpc":"2.0","id":40,"method":"ping","params":{"pad":"' + ("x" * 1_100_000) + '"}}\n'
+        follow = '{"jsonrpc":"2.0","id":41,"method":"ping"}\n{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":40}}\n'
+        out = StringIO()
+        server.serve(stdin=StringIO(huge + follow), stdout=out)
+        lines = [json.loads(ln) for ln in out.getvalue().splitlines() if ln.strip()]
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(lines[0]["error"]["code"], -32600)
+        self.assertEqual(lines[1], {"jsonrpc": "2.0", "id": 41, "result": {}})
+
+        # 5. Content-Length framing support.
+        body = json.dumps({"jsonrpc": "2.0", "id": 50, "method": "ping"})
+        framed_in = f"Content-Length: {len(body.encode('utf-8'))}\r\n\r\n{body}"
+        framed_out = StringIO()
+        server.serve(stdin=StringIO(framed_in), stdout=framed_out)
+        self.assertTrue(framed_out.getvalue().startswith("Content-Length: "))
+        self.assertIn('"id":50', framed_out.getvalue())
+
+    def test_subprocess_execution_timeout_kills_process_group(self):
+        import sys
+        from localci.mcp_server import _terminate_process_group
+        with subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(60)"],
+            start_new_session=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        ) as proc:
+            self.assertIsNone(proc.poll())
+            _terminate_process_group(proc, grace_seconds=1.0)
+            self.assertIsNotNone(proc.poll())
 
 
 if __name__ == "__main__":

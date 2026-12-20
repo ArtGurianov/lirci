@@ -1,6 +1,7 @@
 """Guided onboarding and status inspection for dedicated LIRCI Lima VMs."""
 from __future__ import annotations
 
+from importlib import resources as importlib_resources
 import os
 from pathlib import Path
 import re
@@ -29,6 +30,7 @@ def add_arguments(parser):
     init.add_argument("--image-path", help="versioned Ubuntu cloud image path under cloud-images.ubuntu.com (e.g. releases/noble/release-YYYYMMDD/ubuntu-24.04-server-cloudimg-arm64.img)")
     init.add_argument("--image-sha256", help="64-hex SHA-256 of the verified Ubuntu ARM64 image")
     init.add_argument("--from-ubuntu-sums", type=Path, help="path to a locally verified Ubuntu SHA256SUMS file")
+    init.add_argument("--verify-gpg", type=Path, help="optional detached GPG signature (SHA256SUMS.gpg) verified with gpg before reading --from-ubuntu-sums")
     init.add_argument("--release-dir", help="release directory under cloud-images.ubuntu.com when using --from-ubuntu-sums (e.g. releases/noble/release-20260401)")
     init.add_argument("--cpus", type=int, default=4)
     init.add_argument("--memory", default="8GiB")
@@ -61,16 +63,51 @@ def parse_ubuntu_sha256sums(sums_path: Path, release_dir: str, image_name: str =
     return f"{clean_dir}/{image_name}", matches[0]
 
 
+def verify_gpg_signature(sums_path: Path, sig_path: Path) -> str:
+    if not sums_path.is_file() or sums_path.is_symlink():
+        raise Refused("VM_SHA256SUMS_INVALID")
+    if not sig_path.is_file() or sig_path.is_symlink():
+        raise Refused("VM_GPG_SIGNATURE_INVALID")
+    gpg = shutil.which("gpg")
+    if not gpg:
+        raise Refused("VM_GPG_UNAVAILABLE: install GnuPG or verify SHA256SUMS manually before passing it")
+    proc = subprocess.run(
+        [gpg, "--batch", "--status-fd", "1", "--verify", str(sig_path), str(sums_path)],
+        capture_output=True, text=True, timeout=30,
+    )
+    if proc.returncode != 0:
+        raise Refused("VM_GPG_VERIFICATION_FAILED: detached signature did not verify against SHA256SUMS")
+    validsig = None
+    for line in proc.stdout.splitlines():
+        if line.startswith("[GNUPG:] VALIDSIG "):
+            parts = line.split()
+            if len(parts) >= 3:
+                validsig = parts[2]
+                break
+    if not validsig:
+        raise Refused("VM_GPG_VERIFICATION_FAILED: gpg did not report VALIDSIG")
+    return validsig
+
+
 def _load_template(profile_name: str, template_dir: Path | None = None) -> str:
     filename = "lima-rosetta.yaml.in" if profile_name == "rosetta" else "lima.yaml.in"
-    candidates = []
     if template_dir is not None:
-        candidates.append(template_dir / filename)
+        explicit = template_dir / filename
+        if explicit.is_file():
+            return explicit.read_text(encoding="utf-8")
+        raise Refused(f"VM_TEMPLATE_NOT_FOUND: {explicit}")
+    try:
+        packaged = importlib_resources.files("localci.vm_templates").joinpath(filename)
+        if packaged.is_file():
+            return packaged.read_text(encoding="utf-8")
+    except (ModuleNotFoundError, FileNotFoundError, OSError):
+        pass
     pkg_root = Path(__file__).resolve().parents[1]
-    candidates.append(pkg_root / "vm" / filename)
-    candidates.append(Path(sys.prefix) / "share" / "lirci" / "vm" / filename)
-    candidates.append(Path("/opt/homebrew/share/lirci/vm") / filename)
-    for path in candidates:
+    for path in (
+        pkg_root / "vm" / filename,
+        Path(sys.prefix) / "share" / "lirci" / "vm" / filename,
+        Path("/opt/homebrew/share/lirci/vm") / filename,
+    ):
         if path.is_file():
             return path.read_text(encoding="utf-8")
     raise Refused(f"VM_TEMPLATE_NOT_FOUND: {filename}")
@@ -176,13 +213,19 @@ def vm_status(home: Path) -> dict:
 
 def vm_init(args) -> tuple[dict, int]:
     home = _resolve_lima_home(args)
+    gpg_fingerprint = None
+    verify_gpg = getattr(args, "verify_gpg", None)
     if args.from_ubuntu_sums is not None:
         if not args.release_dir:
             raise Refused("VM_RELEASE_DIR_REQUIRED: pass --release-dir with --from-ubuntu-sums")
         if args.image_path or args.image_sha256:
             raise Refused("VM_IMAGE_CONFLICT: use either --from-ubuntu-sums or --image-path/--image-sha256")
+        if verify_gpg is not None:
+            gpg_fingerprint = verify_gpg_signature(args.from_ubuntu_sums, verify_gpg)
         image_path, image_sha256 = parse_ubuntu_sha256sums(args.from_ubuntu_sums, args.release_dir)
     else:
+        if verify_gpg is not None:
+            raise Refused("VM_GPG_REQUIRES_SUMS: pass --from-ubuntu-sums with --verify-gpg")
         if not args.image_path or not args.image_sha256:
             raise Refused("VM_IMAGE_REQUIRED: pass --image-path and --image-sha256, or --from-ubuntu-sums and --release-dir")
         image_path, image_sha256 = args.image_path, args.image_sha256
@@ -197,6 +240,15 @@ def vm_init(args) -> tuple[dict, int]:
         template_dir=args.template_dir,
     )
     config_sha = digest(rendered)
+    gpg_meta = {
+        "gpg_verified_by_lirci": gpg_fingerprint is not None,
+        "gpg_signer_fingerprint": gpg_fingerprint,
+        "checksum_notice": (
+            "Detached GPG signature verified by LIRCI; confirm signer fingerprint matches Canonical's published Cloud Image Builder key."
+            if gpg_fingerprint is not None
+            else "SHA-256 was not GPG-verified by LIRCI; ensure SHA256SUMS was verified against Canonical's signing key before trusting this image."
+        ),
+    }
 
     if args.dry_run:
         return {
@@ -208,6 +260,7 @@ def vm_init(args) -> tuple[dict, int]:
             "image_path": image_path,
             "image_sha256": image_sha256,
             "config_sha256": config_sha,
+            **gpg_meta,
             "config_yaml": rendered.decode("utf-8"),
         }, 0
 
@@ -244,6 +297,7 @@ def vm_init(args) -> tuple[dict, int]:
         "profile": args.profile,
         "config_file": str(config_file),
         "config_sha256": config_sha,
+        **gpg_meta,
         "next_command": (
             f"lirci --lima-home {home} doctor --json"
             if started
