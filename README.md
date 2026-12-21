@@ -89,7 +89,7 @@ Run `lirci config validate` before committing. The CLI also checks the YAML itse
 - [Reviewed workflow adapters, optional project profiles, and sealed compatibility evidence](docs/COMPAT-WORKFLOWS.md)
 - [Preload pinned images and Playwright](docs/RESOURCE-CACHE.md)
 - [Attested resume and sealed job provenance](docs/ATTESTED-RESUME.md)
-- [MCP server for AI coding agents](docs/MCP.md)
+- [MCP server for AI coding agents](docs/MCP.md) · [Glama listing](https://glama.ai/mcp/servers/ArtGurianov/lirci)
 - [VM trust model and interrupted-run recovery](docs/TRUST.md)
 - [Offline fresh-run policy](docs/OFFLINE-ATTESTATION.md)
 - [Advisory publisher setup](docs/ADVISORY-PUBLISH.md)
