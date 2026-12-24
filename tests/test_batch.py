@@ -92,8 +92,10 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(code, status, err.getvalue())
         return json.loads(out.getvalue()) if out.getvalue() else err.getvalue()
 
-    def plan(self, *members, status=0):
+    def plan(self, *members, status=0, squash_last=False):
         flags = [value for number in members or (11, 12) for value in ("--pr", number)]
+        if squash_last:
+            flags.append("--squash-last")
         return self.cli("plan", "--github-repo", "test/source", "--integration-pr", 10, *flags, status=status)
 
     def saved(self):
@@ -172,13 +174,17 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(len(manifest["members"][1]["commits"]), 1)
         self.assertIn("BATCH_UNDECLARED_BASE", self.plan(12, 11, status=2))
 
-    def test_exact_stack_preserves_the_original_merge_and_both_parents(self):
+    def sync_second(self):
         self.git("switch", "-q", "feature/second")
         self.git("merge", "--no-ff", "-m", "sync first member", self.first)
         top = self.git("rev-parse", "HEAD")
         self.branches["feature/second"] = top
         self.pulls[12] = self.pull(12, "feature/first", "feature/second")
         self.git("switch", "-q", "integration")
+        return top
+
+    def test_exact_stack_preserves_the_original_merge_and_both_parents(self):
+        top = self.sync_second()
         self.git("reset", "--hard", top)
         marker = self.commit("empty marker")
         self.update_integration(marker)
@@ -192,6 +198,30 @@ class BatchTests(unittest.TestCase):
         self.git("commit", "-qa", "--amend", "--no-edit")
         self.update_integration(self.git("rev-parse", "HEAD"))
         self.assertIn("BATCH_NONLINEAR_HISTORY", self.plan(status=2))
+
+    def test_explicit_tail_squash_requires_exact_parent_and_tree(self):
+        top = self.sync_second()
+        tree = self.git("rev-parse", top + "^{tree}")
+        candidate = self.git("commit-tree", tree, "-p", self.first, "-m", "squashed tail")
+        self.update_integration(candidate)
+        self.assertIn("BATCH_NONLINEAR_HISTORY", self.plan(status=2))
+        manifest = self.plan(squash_last=True)
+        self.assertTrue(manifest["squash_last"])
+        self.assertIsNone(manifest["marker"])
+        self.assertEqual(manifest["members"][-1]["squashed_to"], candidate)
+        self.assertEqual([row["source"] for row in manifest["members"][-1]["commits"]], [self.second, top])
+        path = self.root / "batch.json"
+        path.write_text(json.dumps(manifest))
+        path.chmod(0o600)
+        self.assertEqual(self.cli("plan", "--batch-file", path), manifest)
+        self.git("reset", "--hard", candidate)
+        self.edit_line(3, "unauthorized edit")
+        self.git("commit", "-qa", "--amend", "--no-edit")
+        self.update_integration(self.git("rev-parse", "HEAD"))
+        self.assertIn("BATCH_SQUASH_LAST_NOT_EXACT_STACK_DELTA", self.plan(status=2, squash_last=True))
+        wrong_parent = self.git("commit-tree", tree, "-p", self.base, "-m", "squashed all members")
+        self.update_integration(wrong_parent)
+        self.assertIn("BATCH_SQUASH_LAST_NOT_EXACT_STACK_DELTA", self.plan(status=2, squash_last=True))
 
     def test_extra_or_substituted_integration_changes_are_refused(self):
         self.edit_line(3, "new integration change")

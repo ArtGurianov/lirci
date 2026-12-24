@@ -30,6 +30,7 @@ def add_arguments(parser):
     plan.add_argument("--github-repo", help="GitHub.com repository in owner/name form")
     plan.add_argument("--integration-pr", type=int)
     plan.add_argument("--pr", type=int, action="append", help="member PR, in integration order; repeat")
+    plan.add_argument("--squash-last", action="store_true", help="verify a single final commit for the last stacked PR")
     review.add_argument("--launcher", required=True, help="reviewed launcher commit")
     review.add_argument("--adapter")
     project_config.add_selection(review)
@@ -143,14 +144,16 @@ def replay(repo, previous, source_parent, source, rebased):
     return expected
 
 
-def preserved_stack(repo, integration, members):
+def preserved_stack(repo, integration, members, *, squash_last):
     head = integration["head"]["sha"]
-    last = members[-1]["head"]["sha"]
-    # The marker must be an empty child of the exact last source head, not a reconstruction.
-    if git_output(repo, "rev-list", "--parents", "--max-count=1", head).split() != [head, last]:
+    tail = members[-1]
+    parent = tail["base" if squash_last else "head"]["sha"]
+    if git_output(repo, "rev-list", "--parents", "--max-count=1", head).split() != [head, parent]:
         return None
     final_tree = tree(repo, head)
-    if final_tree != tree(repo, last):
+    if final_tree != tree(repo, tail["head"]["sha"]):
+        return None
+    if squash_last and final_tree == tree(repo, parent):
         return None
     prior = integration["base"]
     mappings = []
@@ -163,17 +166,27 @@ def preserved_stack(repo, integration, members):
         history = git_output(repo, "rev-list", "--reverse", "--topo-order", "--parents",
                              f"--max-count={remaining + 1}", f"{base}..{tip}").splitlines()
         require(0 < len(history) <= remaining, "BATCH_COMMIT_COUNT")
+        squashed = squash_last and member is tail
         commits = []
         for row in history:
             sha, *parents = row.split()
-            commits.append({"source": sha, "rebased": sha, "tree": tree(repo, sha), "parents": parents})
-        mappings.append({**member, "range_base": base, "commits": commits})
+            commit = {"source": sha, "tree": tree(repo, sha), "parents": parents}
+            if not squashed:
+                commit["rebased"] = sha
+            commits.append(commit)
+        mapping = {**member, "range_base": base, "commits": commits}
+        if squashed:
+            mapping["squashed_to"] = head
+        mappings.append(mapping)
         remaining -= len(history)
         prior = member["head"]
-    return {"members": mappings, "integration_tree": final_tree, "marker": head}
+    result = {"members": mappings, "integration_tree": final_tree, "marker": None if squash_last else head}
+    if squash_last:
+        result["squash_last"] = True
+    return result
 
 
-def prove_membership(repo, observed):
+def prove_membership(repo, observed, *, squash_last=False):
     integration = observed["integration"]
     base = integration["base"]["sha"]
     head = integration["head"]["sha"]
@@ -183,9 +196,10 @@ def prove_membership(repo, observed):
             "BATCH_HEAD_IS_TARGET_REF")
     with history_store(repo) as store:
         prove(store, head, base)
-        preserved = preserved_stack(store, integration, members)
+        preserved = preserved_stack(store, integration, members, squash_last=squash_last)
         if preserved is not None:
             return preserved
+        require(not squash_last, "BATCH_SQUASH_LAST_NOT_EXACT_STACK_DELTA")
         combined = linear_history(store, base, head)
         previous = base
         seen = set()
@@ -222,23 +236,36 @@ def prove_membership(repo, observed):
 
 
 def verify_workflow_history(repo, manifest, paths):
+    commits = set()
     for member in manifest["members"]:
         for commit in member["commits"]:
-            for sha in {commit["source"], commit["rebased"]}:
-                change = git_output(repo, "--literal-pathspecs", "diff-tree", "-r", "-m", "--no-commit-id",
-                                    "--name-only", sha, "--", *paths)
-                require(not change, f"BATCH_WORKFLOW_HISTORY_CHANGED: {sha}")
+            commits.add(commit["source"])
+            if "rebased" in commit:
+                commits.add(commit["rebased"])
+        if "squashed_to" in member:
+            commits.add(member["squashed_to"])
+    for sha in sorted(commits):
+        change = git_output(repo, "--literal-pathspecs", "diff-tree", "-r", "-m", "--no-commit-id",
+                            "--name-only", sha, "--", *paths)
+        require(not change, f"BATCH_WORKFLOW_HISTORY_CHANGED: {sha}")
 
 
 def dispatch(args, backend_factory):
     if args.batch_action == "review":
         require(args.trusted_code, "TRUSTED_CODE_CONFIRMATION_REQUIRED")
     saved = None
+    squash_last = getattr(args, "squash_last", False)
     if args.batch_file is not None:
-        require(not any(getattr(args, name, None) is not None for name in ("github_repo", "integration_pr", "pr")),
+        require(not squash_last
+                and not any(getattr(args, name, None) is not None for name in ("github_repo", "integration_pr", "pr")),
                 "BATCH_FILE_CONFLICT")
         saved = read_document(args.batch_file)
-        fields(saved, "schema repository repository_id integration members integration_tree marker", "BATCH_MANIFEST_SCHEMA")
+        keys = "schema repository repository_id integration members integration_tree marker"
+        if type(saved) is dict and "squash_last" in saved:
+            require(saved["squash_last"] is True, "BATCH_MANIFEST_SCHEMA")
+            squash_last = True
+            keys += " squash_last"
+        fields(saved, keys, "BATCH_MANIFEST_SCHEMA")
         require(type(saved["schema"]) is int and saved["schema"] == 1, "BATCH_MANIFEST_SCHEMA")
         try:
             repository = saved["repository"]
@@ -249,7 +276,8 @@ def dispatch(args, backend_factory):
     else:
         repository, integration, members = args.github_repo, args.integration_pr, args.pr
     observed = observe(repository, integration, members)
-    manifest = {"schema": 1, "repository": repository, **observed, **prove_membership(args.repo, observed)}
+    manifest = {"schema": 1, "repository": repository, **observed,
+                **prove_membership(args.repo, observed, squash_last=squash_last)}
     require(saved is None or canonical(saved) == canonical(manifest), "BATCH_MANIFEST_CHANGED")
     if args.batch_action == "plan":
         require(observe(repository, integration, members) == observed, "BATCH_MANIFEST_CHANGED")

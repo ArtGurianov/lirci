@@ -18,7 +18,9 @@ lirci batch plan --repo . --batch-file "$batch_dir/batch.json"
 
 The planner reads open PRs and branch tips from GitHub.com and repeats the read after verification. It records the repository ID, exact base and head for each PR, source ranges, and the original commit, rebased commit and tree for every step. Replaying into a temporary object store checks each tree without changing the local refs, index or working tree.
 
-Each member must target the integration base branch or an earlier member's branch. Replayed histories have a unique merge base, linear commits and no duplicate source commits. A stack already rooted on the current target can also keep its existing merge commits. For this case, each PR must be based on the exact preceding PR head, and the integration head must be a single empty child of the top PR. The manifest records every original parent in the preserved history. Conflict resolutions made during batch assembly, squashes, dropped commits, and extra integration changes require a newly reviewed candidate outside this batch mode. The planner accepts up to 12 members and 128 source commits.
+Each member must target the integration base branch or an earlier member's branch. Replayed histories have a unique merge base, linear commits and no duplicate source commits. A stack already rooted on the current target can also keep its existing merge commits. For this case, each PR must be based on the exact preceding PR head, and the integration head must be a single empty child of the top PR. The manifest records every original parent in the preserved history. The planner accepts up to 12 members and 128 source commits.
+
+To deliberately squash the last PR of an already based stack, pass `--squash-last` when generating the manifest. The integration head must then have the exact preceding PR head as its only parent, and its tree must equal the last PR's tree. The manifest records the original history and the new single commit. CI checks the resulting candidate history. Other squashes, conflict resolutions, dropped commits, and unaccounted integration changes are refused.
 
 ## Run a diagnostic review
 
