@@ -10,6 +10,8 @@ Run and resume locally without a hosting account. Use [reviewed project workflow
 
 [Advisory publication](docs/ADVISORY-PUBLISH.md) supports GitHub Checks, GitLab.com external commit statuses, and Bitbucket Cloud build statuses. The publisher checks the current head and base before delivery. GitLab.com and Bitbucket Cloud support private same-repository requests. Required merge-gate enforcement remains experimental. See the [trust model](docs/TRUST.md) for what the receipts establish.
 
+[Batch Review](docs/BATCH-REVIEW.md) verifies that an integration PR contains the ordered changes from multiple GitHub PRs and runs one diagnostic workflow on the combined head.
+
 ## Install with Homebrew
 
 On Apple Silicon macOS, run these commands from a native arm64 shell.

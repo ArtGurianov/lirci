@@ -9,7 +9,7 @@ import sys
 import uuid
 
 from . import __version__
-from . import attestation
+from . import attestation, batch
 from . import compat_cli, mcp_server, onboarding, project_config, publisher, resources
 from .backend import Lima, workload
 from .model import Refused, digest, exact_plan_id
@@ -28,6 +28,7 @@ def arguments(argv, prog):
     doctor.add_argument("--json", action="store_true")
     attestation.add_arguments(group.add_parser("attest", help="evaluate an offline execution policy"))
     compat_cli.add_arguments(group.add_parser("compat", help="run a reviewed project workflow subset"))
+    batch.add_arguments(group.add_parser("batch", help="plan or review an integration PR"))
     project_config.add_arguments(group.add_parser("config", help="validate or resolve a project manifest"))
     resources.add_arguments(group.add_parser("cache", help="warm or inspect pinned guest images"))
     publisher.add_arguments(group.add_parser("publish-check", help="publish an advisory GitHub check"))
@@ -62,13 +63,17 @@ def main(argv=None, backend_factory=Lima, *, prog=None):
     if args.lima_home is not None:
         backend_factory = partial(backend_factory, home=args.lima_home)
     prev_term = None
-    if args.action in {"compat", "attest", "run", "resume"}:
+    if args.action in {"compat", "batch", "attest", "run", "resume"}:
         def _on_sigterm(_signum, _frame):
             raise SystemExit(143)
         prev_term = signal.signal(signal.SIGTERM, _on_sigterm)
     try:
         if args.action == "compat":
             result, code = compat_cli.dispatch(args, backend_factory)
+            emit(result)
+            return code
+        if args.action == "batch":
+            result, code = batch.dispatch(args, backend_factory)
             emit(result)
             return code
         if args.action == "config":
