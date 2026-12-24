@@ -143,6 +143,36 @@ def replay(repo, previous, source_parent, source, rebased):
     return expected
 
 
+def preserved_stack(repo, integration, members):
+    head = integration["head"]["sha"]
+    last = members[-1]["head"]["sha"]
+    # The marker must be an empty child of the exact last source head, not a reconstruction.
+    if git_output(repo, "rev-list", "--parents", "--max-count=1", head).split() != [head, last]:
+        return None
+    final_tree = tree(repo, head)
+    if final_tree != tree(repo, last):
+        return None
+    prior = integration["base"]
+    mappings = []
+    remaining = MAX_COMMITS
+    for member in members:
+        if member["base"] != prior:
+            return None
+        base, tip = prior["sha"], member["head"]["sha"]
+        prove(repo, tip, base)
+        history = git_output(repo, "rev-list", "--reverse", "--topo-order", "--parents",
+                             f"--max-count={remaining + 1}", f"{base}..{tip}").splitlines()
+        require(0 < len(history) <= remaining, "BATCH_COMMIT_COUNT")
+        commits = []
+        for row in history:
+            sha, *parents = row.split()
+            commits.append({"source": sha, "rebased": sha, "tree": tree(repo, sha), "parents": parents})
+        mappings.append({**member, "range_base": base, "commits": commits})
+        remaining -= len(history)
+        prior = member["head"]
+    return {"members": mappings, "integration_tree": final_tree, "marker": head}
+
+
 def prove_membership(repo, observed):
     integration = observed["integration"]
     base = integration["base"]["sha"]
@@ -152,6 +182,10 @@ def prove_membership(repo, observed):
     require(all(pull["head"]["ref"] != integration["base"]["ref"] for pull in [integration, *members]),
             "BATCH_HEAD_IS_TARGET_REF")
     with history_store(repo) as store:
+        prove(store, head, base)
+        preserved = preserved_stack(store, integration, members)
+        if preserved is not None:
+            return preserved
         combined = linear_history(store, base, head)
         previous = base
         seen = set()
@@ -191,8 +225,8 @@ def verify_workflow_history(repo, manifest, paths):
     for member in manifest["members"]:
         for commit in member["commits"]:
             for sha in {commit["source"], commit["rebased"]}:
-                change = git_output(repo, "--literal-pathspecs", "diff-tree", "-r", "--no-commit-id",
-                                    "--name-only", sha + "^", sha, "--", *paths)
+                change = git_output(repo, "--literal-pathspecs", "diff-tree", "-r", "-m", "--no-commit-id",
+                                    "--name-only", sha, "--", *paths)
                 require(not change, f"BATCH_WORKFLOW_HISTORY_CHANGED: {sha}")
 
 

@@ -172,6 +172,27 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(len(manifest["members"][1]["commits"]), 1)
         self.assertIn("BATCH_UNDECLARED_BASE", self.plan(12, 11, status=2))
 
+    def test_exact_stack_preserves_the_original_merge_and_both_parents(self):
+        self.git("switch", "-q", "feature/second")
+        self.git("merge", "--no-ff", "-m", "sync first member", self.first)
+        top = self.git("rev-parse", "HEAD")
+        self.branches["feature/second"] = top
+        self.pulls[12] = self.pull(12, "feature/first", "feature/second")
+        self.git("switch", "-q", "integration")
+        self.git("reset", "--hard", top)
+        marker = self.commit("empty marker")
+        self.update_integration(marker)
+        manifest = self.plan()
+        second = manifest["members"][1]["commits"]
+        self.assertEqual([row["source"] for row in second], [self.second, top])
+        self.assertEqual(second[-1]["parents"], [self.second, self.first])
+        self.assertEqual(second[-1]["rebased"], top)
+        self.assertEqual(manifest["marker"], marker)
+        self.edit_line(3, "integration change")
+        self.git("commit", "-qa", "--amend", "--no-edit")
+        self.update_integration(self.git("rev-parse", "HEAD"))
+        self.assertIn("BATCH_NONLINEAR_HISTORY", self.plan(status=2))
+
     def test_extra_or_substituted_integration_changes_are_refused(self):
         self.edit_line(3, "new integration change")
         self.update_integration(self.commit("extra change"))
